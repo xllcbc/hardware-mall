@@ -61,7 +61,7 @@
                   </div>
                 </template>
               </el-image>
-              <div v-else class="user-avatar avatar-fallback">
+              <div v-else class="user-avatar avatar-placeholder">
                 <el-icon><User /></el-icon>
               </div>
               <div class="user-detail">
@@ -512,6 +512,13 @@ function parseLevelIdQuery(value: unknown): number | null {
   justify-content: center;
   width: 100%;
   height: 100%;
+}
+
+/* 宽高继承 .user-avatar 的 40px，勿在此声明尺寸，否则会覆盖掉 */
+.avatar-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .user-detail {
