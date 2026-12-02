@@ -79,7 +79,9 @@ jobs:
             docker-compose.prod.yml \
             docs/release-runbook.md \
             db/migration \
-            scripts/release
+            scripts/release \
+            scripts/backup \
+            scripts/ops
 
       - name: Upload release kit
         uses: appleboy/scp-action@v0.1.7
@@ -109,7 +111,7 @@ jobs:
             set -euo pipefail
             cd /opt/hardware-mall
             tar -xzf release-kit.tgz
-            chmod +x scripts/release/*.sh
+            chmod +x scripts/release/*.sh scripts/backup/*.sh scripts/ops/*.sh
 
             set -a
             . ./.env
@@ -184,7 +186,7 @@ jobs:
               trap - ERR
               set +e
               echo "Release failed; rolling back images." >&2
-              IMAGE_TAG="$previous_tag" docker compose -f docker-compose.prod.yml up -d backend admin
+              IMAGE_TAG="$previous_tag" docker compose -f docker-compose.prod.yml up -d --remove-orphans backend admin
               RELEASE_API_BASE="http://127.0.0.1:8080" RELEASE_ADMIN_BASE="http://127.0.0.1" \
                 bash scripts/release/smoke.sh
               exit 1
@@ -197,7 +199,7 @@ jobs:
               || docker pull "$REGISTRY/$NAMESPACE/hardware-mall-admin:$previous_tag"
 
             IMAGE_TAG="$RELEASE_TAG" docker compose -f docker-compose.prod.yml pull backend admin
-            IMAGE_TAG="$RELEASE_TAG" docker compose -f docker-compose.prod.yml up -d backend admin
+            IMAGE_TAG="$RELEASE_TAG" docker compose -f docker-compose.prod.yml up -d --remove-orphans backend admin
             RELEASE_API_BASE="http://127.0.0.1:8080" RELEASE_ADMIN_BASE="http://127.0.0.1" \
               bash scripts/release/smoke.sh
 

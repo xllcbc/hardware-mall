@@ -6,6 +6,11 @@ services:
     container_name: hw-backend
     network_mode: host
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       redis:
         condition: service_healthy
@@ -20,6 +25,11 @@ services:
     image: crpi-gryw2txgea9uqhmk.cn-beijing.personal.cr.aliyuncs.com/hardware-mall/redis:7-alpine
     container_name: hw-redis
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "6379:6379"
     volumes:
@@ -36,6 +46,11 @@ services:
     image: ${DOCKER_REGISTRY}/${DOCKER_NAMESPACE}/hardware-mall-admin:${IMAGE_TAG:-latest}
     container_name: hw-admin
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       - backend
     extra_hosts:
