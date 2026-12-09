@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+OPS_DIR="$(cd "$HERE/.." && pwd)"
+. "$HERE/lib/test-helpers.sh"
+
+# Linux 上 `bash\r` 会直接报错；所有 ops shell 文件必须只用 LF。
+if grep -rIl $'\r' "$OPS_DIR" --include='*.sh'; then
+    fail "ops scripts must use LF line endings"
+fi
+
+for entry in "$OPS_DIR/manual-capture.sh" "$OPS_DIR/lib/incident-common.sh"; do
+    assert_file "$entry"
+done
+
+echo "PASS: ops scripts use LF line endings"
