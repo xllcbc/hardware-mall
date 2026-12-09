@@ -83,26 +83,37 @@ incident_parse_time() {
 # 创建包目录、六个子目录与 MANIFEST 中间状态；成功时把包路径打印到 stdout。
 incident_new_pack() {
     local role="${1:?role required}"
-    local ts="${2:-${INCIDENT_TS:-$(date +%Y%m%d-%H%M%S)}}"
-    local root pack dir
+    local explicit_ts="${INCIDENT_TS:-}"
+    local ts="${2:-${explicit_ts:-$(date +%Y%m%d-%H%M%S)}}"
+    local root pack dir attempt
 
     case "$role" in
         auto|manual) ;;
         *) incident_die "invalid pack role: $role" ;;
     esac
-    case "$ts" in
-        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]) ;;
-        *) incident_die "invalid incident timestamp: $ts" ;;
-    esac
 
     root="$(incident_root)"
-    pack="$root/$ts-$role"
-
     (umask 077 && mkdir -p "$root") || incident_die "cannot create incident root: $root"
     chmod 0700 "$root" || incident_die "cannot chmod incident root: $root"
+
+    # 同一秒内重复人工取证时等到下一秒；显式 INCIDENT_TS（测试）则直接报冲突。
+    for attempt in 1 2 3 4 5; do
+        case "$ts" in
+            [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+            *) incident_die "invalid incident timestamp: $ts" ;;
+        esac
+        pack="$root/$ts-$role"
+        [ ! -e "$pack" ] && break
+        if [ -n "$explicit_ts" ] || [ "${2:-}" != "" ]; then
+            incident_die "incident pack already exists: $pack"
+        fi
+        sleep 1
+        ts="$(date +%Y%m%d-%H%M%S)"
+    done
     if [ -e "$pack" ]; then
         incident_die "incident pack already exists: $pack"
     fi
+
     (umask 077 && mkdir "$pack") || incident_die "cannot create incident pack: $pack"
     chmod 0700 "$pack"
 

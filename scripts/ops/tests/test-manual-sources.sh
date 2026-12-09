@@ -30,6 +30,7 @@ case "$1" in
   stats) printf 'hw-backend\t0.1%%\t100MiB / 2GiB\n' ;;
   inspect)
     case "$*" in
+      *'Config.Image'*) printf 'hw-backend:test\n' ;;
       *'range .Mounts'*) printf '%s\n' "$APP_LOG_DIR" ;;
       *) printf '[{"Name":"hw-backend"}]\n' ;;
     esac
@@ -98,6 +99,7 @@ for item in journal sar docker mysql redis app-logs; do
         fail "unexpected missing item: $item"
     fi
 done
+assert_contains "$pack/MANIFEST.txt" "image_tags: hw-backend:test"
 
 # 时间窗必须传给 journalctl 和 docker logs。
 assert_contains "$STUB_CALLS" "journalctl --since 2026-12-09T10:00:00"

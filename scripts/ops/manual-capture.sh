@@ -42,6 +42,19 @@ usage() {
     sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
 }
 
+pack=""
+finalized=0
+finalize_on_exit() {
+    local rc=$?
+    trap - EXIT
+    if [ "$finalized" -eq 0 ] && [ -n "$pack" ] && [ -d "$pack" ]; then
+        # 采集被中断时也留下可读的 MANIFEST，而不是半成品目录。
+        incident_finalize_pack "$pack" >/dev/null 2>&1 || true
+    fi
+    exit "$rc"
+}
+trap finalize_on_exit EXIT
+
 # env_value <KEY> [file] — 从不 source .env，避免执行任意内容。
 env_value() {
     local key="$1" file="${2:-$ENV_FILE}"
@@ -193,6 +206,18 @@ resolve_app_log_dir() {
     return 1
 }
 
+resolve_image_tags() {
+    local tags="${IMAGE_TAGS:-}" docker_bin="$DOCKER_BIN" container image
+    if [ -z "$tags" ] && incident_have "$docker_bin"; then
+        for container in $CONTAINERS; do
+            image="$("$docker_bin" inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)"
+            [ -n "$image" ] || continue
+            tags="${tags:+$tags,}$image"
+        done
+    fi
+    printf '%s\n' "${tags:-unknown}"
+}
+
 capture_app_logs() {
     local pack="$1" source name mtime size remaining copied truncated total_files=0
     local max_bytes="$APP_LOG_MAX_BYTES"
@@ -324,20 +349,24 @@ capture_cache() {
 
     local -a args=(-h "$redis_host" -p "$redis_port")
     if [ -n "$redis_pass" ]; then
-        args+=(-a "$redis_pass" --no-auth-warning)
+        # 用 REDISCLI_AUTH 避免密码出现在进程参数里。
+        export REDISCLI_AUTH="$redis_pass"
     fi
 
-    if incident_capture "$pack" cache/info.txt 20 "$redis_bin" "${args[@]}" INFO; then
+    if REDISCLI_AUTH="${REDISCLI_AUTH:-}" incident_capture "$pack" cache/info.txt 20 \
+        "$redis_bin" "${args[@]}" INFO; then
         incident_record_included "$pack" cache/info.txt
     else
         status=$?
         incident_record_missing "$pack" redis "redis-cli INFO 失败（退出码 $status）"
         return 0
     fi
-    if incident_capture "$pack" cache/clients.txt 20 "$redis_bin" "${args[@]}" CLIENT LIST; then
+    if REDISCLI_AUTH="${REDISCLI_AUTH:-}" incident_capture "$pack" cache/clients.txt 20 \
+        "$redis_bin" "${args[@]}" CLIENT LIST; then
         incident_record_included "$pack" cache/clients.txt
     fi
-    if incident_capture "$pack" cache/slowlog.txt 20 "$redis_bin" "${args[@]}" SLOWLOG GET 50; then
+    if REDISCLI_AUTH="${REDISCLI_AUTH:-}" incident_capture "$pack" cache/slowlog.txt 20 \
+        "$redis_bin" "${args[@]}" SLOWLOG GET 50; then
         incident_record_included "$pack" cache/slowlog.txt
     fi
 }
@@ -435,7 +464,7 @@ release_tag="${RELEASE_TAG:-unknown}"
 if [ "$release_tag" = "unknown" ] && [ -r /opt/hardware-mall/.current-image-tag ]; then
     release_tag="$(< /opt/hardware-mall/.current-image-tag)"
 fi
-image_tags="${IMAGE_TAGS:-unknown}"
+image_tags="$(resolve_image_tags)"
 
 incident_manifest_set "$pack" incident_id "$incident_id"
 incident_manifest_set "$pack" trigger "$ROLE"
@@ -460,6 +489,7 @@ capture_cache "$pack"
 capture_network "$pack"
 
 incident_finalize_pack "$pack"
+finalized=1
 
 printf '%s\n' "$pack"
 incident_log "manual evidence pack written: $pack"
