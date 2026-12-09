@@ -77,7 +77,6 @@ jobs:
         run: |
           tar -czf release-kit.tgz \
             docker-compose.prod.yml \
-            docs/release-runbook.md \
             db/migration \
             scripts/release \
             scripts/backup \

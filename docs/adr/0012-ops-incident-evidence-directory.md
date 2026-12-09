@@ -34,14 +34,14 @@
 5. **保留与权限**：30 天或 1 GB，先到者为准；先删最旧 auto 再删最旧 manual；永不删 `latest`
    目标；清理默认 dry-run，`--apply` 才删除；目录 0700 root-only，不自动上传，复盘文档脱敏。
 6. **脚本上线、文档不上服务器**：`scripts/ops/` 随 release kit 部署；`docs/ops/` 只在仓库，
-   是唯一入口；服务端不保留文档副本。
+   是唯一入口；release kit 的 `tar` 列表不含任何 `docs/` 路径，服务端不保留文档副本。
 7. **安装幂等**：用带标记的 root cron 块和独立 logrotate 配置管理计划任务，默认 dry-run，
    安装前后自检 docker / curl / 目录权限 / cron / logrotate 语法。
 8. **单机扁平**：不做 hostname 子目录；MANIFEST 记录 hostname，为将来多机追溯留信息。
 9. **取证纪律**：只读采集，不重启、不终止容器；允许向 JVM 发送 `SIGQUIT` 取线程栈；容器不在
    运行时直接退出，不计数、不生成包。
 
-## 被否决项
+## 备选方案（被否决项）
 
 - **`/root/incident-*` 临时目录**：否决。它把证据放在 root 家目录，路径每次现编、不受统一保留
   策略管理，也无法保证 0700 与 `latest` 语义；事故时还要先问“上次放哪了”。已迁移到
@@ -61,8 +61,8 @@
 - 出事时只有一条路径要找：`incidents/latest`；证据包可比较、可追溯（collector sha256、
   release_tag、image_tags）。
 - 自动取证有冷却与 30 秒预算，最坏情况下只增加一次只读采集，不会放大故障。
-- 2C2G 磁盘有明确上限：证据 1 GB + 单包 200 MB；运行时日志仍由 logrotate 14 天和容器
-  `10m×3` 控制。
+- 2C2G 磁盘有明确上限：证据 1 GB + 单包 200 MB；运行时日志仍由 logrotate 14 天和
+  `docker-compose.prod.yml` 的 `10m×3` 控制。
 - 文档与脚本分离：服务器上的脚本可能比 main 新或旧，但文档不会漂移；排查结论只写回仓库。
 - 应用日志 bind mount 未做，容器重建仍会丢应用日志文件，只能依赖 `docker logs` 与证据包导出。
 

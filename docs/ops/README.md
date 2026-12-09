@@ -9,7 +9,7 @@
 
 | 类型 | 是什么 | 谁产生 | 放在哪 | 生命周期 |
 |---|---|---|---|---|
-| **运行时日志** | 应用、容器、内核、journald 持续写入的流水 | 应用 logback、Docker `json-file`、journald | 容器 `/var/log/hardware-mall/`、`docker logs`、journald | 自动滚动（logrotate 14 天、journald vacuum、容器 10m×3），会丢 |
+| **运行时日志** | 应用、容器、内核、journald 持续写入的流水 | 应用 logback、Docker `json-file`、journald | 容器 `/var/log/hardware-mall/`、`docker logs`、journald | 自动滚动（logrotate 14 天、journald vacuum、`docker-compose.prod.yml` 的 `10m×3`），会丢 |
 | **事故证据包** | 一次事故的只读取证快照，一次事故一份 | `scripts/ops/auto-capture.sh` / `manual-capture.sh` | `/var/log/hardware-mall/incidents/<事故 ID>/` | 保留 30 天或 1 GB，见第 5 节 |
 | **运维脚本** | 可重复执行的采集、清理、安装脚本 | 仓库 `scripts/ops/` | 随 release kit 部署到 `/opt/hardware-mall/scripts/ops/` | 每次发布替换，版本跟随镜像 |
 | **运维文档** | 术语、目录契约、复盘模板、ADR | 仓库 `docs/ops/` 与 `docs/adr/` | **只在仓库** | 随代码评审演进，服务器上没有副本 |
@@ -201,7 +201,7 @@ sudo bash /opt/hardware-mall/scripts/ops/install-ops.sh --apply
 ## 7. 复盘与决策索引
 
 - [事故复盘模板](事故复盘模板.md)
-- [生产磁盘 I/O 限速事件复盘（2026-12-02）](磁盘IO限速事件复盘.md)
+- [生产磁盘 I/O 限速事件复盘（2026-12-02）](2026-12-02-磁盘IO限速事件复盘.md)
 - [ADR-0012：事故证据目录与运维资料边界](../adr/0012-ops-incident-evidence-directory.md)
 - [发布与数据库迁移 Runbook](../release-runbook.md)
 
@@ -212,6 +212,7 @@ sudo bash /opt/hardware-mall/scripts/ops/install-ops.sh --apply
 - `scripts/ops/` 随 release kit 上服务器（见 `.github/workflows/backend-admin-deploy.yml`），
   部署后服务器上有最新采集脚本。
 - `docs/` **不进 release kit**：操作员和开发者是同一人，仓库就是唯一真相源，服务器上不需要
-  文档副本，避免两份内容漂移。新增文档时不要往 release kit 的 `tar` 列表里加 `docs/`。
+  文档副本，避免两份内容漂移。release kit 的 `tar` 列表只含 compose、迁移与 `scripts/`
+  下的脚本，不包含任何 `docs/` 路径；新增文档时不要往里加 `docs/`。
 - 取证脚本不接 CI（沿用 #108 的决定），测试在本地和 PR 证据中运行：
   `bash scripts/ops/tests/test-*.sh`。运维工具不进入发布门禁。

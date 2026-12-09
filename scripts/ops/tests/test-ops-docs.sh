@@ -27,8 +27,8 @@ assert_contains "$OPS_DOC" "YYYYMMDD-HHMMSS"
 assert_contains "$OPS_DOC" "-auto"
 assert_contains "$OPS_DOC" "-manual"
 assert_contains "$OPS_DOC" "latest"
-assert_contains "$OPS_DOC" "/root"
-assert_contains "$OPS_DOC" "/tmp"
+grep -Eq '禁止.*/root.*/tmp' "$OPS_DOC" \
+    || fail "/root and /tmp must be explicitly forbidden in $OPS_DOC"
 
 # MANIFEST 必填字段与缺失/截断段落。
 for key in incident_id trigger detected_at collected_at window_start window_end \
@@ -115,10 +115,10 @@ assert_contains "$adr" "docs/ops"
 
 # ---- 发布边界：脚本上线，文档不上服务器 --------------------------------------
 
-WORKFLOW="$REPO_ROOT/.github/workflows/backend-admin-deploy.yml"
-assert_file "$WORKFLOW"
-assert_contains "$WORKFLOW" "scripts/ops"
-assert_not_contains "$WORKFLOW" "docs/ops"
+DEPLOY_WORKFLOW="$REPO_ROOT/.github/workflows/backend-admin-deploy.yml"
+assert_file "$DEPLOY_WORKFLOW"
+assert_contains "$DEPLOY_WORKFLOW" "scripts/ops"
+assert_not_contains "$DEPLOY_WORKFLOW" "docs/"
 
 assert_dir "$DOCS_DIR/ops"
 if git -C "$REPO_ROOT" check-ignore -q docs/ops/README.md; then
