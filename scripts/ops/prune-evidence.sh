@@ -10,7 +10,7 @@
 #   - 包目录 mtime 超过 PRUNE_RETENTION_DAYS（默认 30）天；
 #   - 所有包总量超过 PRUNE_MAX_BYTES（默认 1GB，1073741824 字节）。
 # 超限时先删最旧的 auto 包，再删最旧的 manual 包，各自从旧到新。
-# latest 指向的包永不删除；latest 目标已不存在时重新指向最新的包，
+# latest 指向的包永不删除；latest 目标已不存在（或 latest 缺失）时重新指向最新的包，
 # 没有包可指时删除悬空的 latest 软链。
 #
 # 环境变量:
@@ -42,7 +42,7 @@ usage() {
 由 root cron 每天 04:30 调用，例如：
   30 4 * * * bash /opt/hardware-mall/scripts/ops/prune-evidence.sh --apply
 保留 30 天或 1GB，先到者为准；超限时先删最旧的 auto，再删最旧的 manual。
-latest 指向的包永不删除；latest 目标丢失后重新指向最新的包。
+latest 指向的包永不删除；latest 缺失或目标丢失后重新指向最新的包。
 环境变量: INCIDENT_ROOT, PRUNE_RETENTION_DAYS, PRUNE_MAX_BYTES, PRUNE_LOG。
 EOF
 }
@@ -227,7 +227,18 @@ for name in "${pack_names[@]}"; do
     newest_survivor="$name"
 done
 
-if [ "$latest_link_ok" -eq 1 ] && ! pack_exists "$latest_name"; then
+# latest 从未建立（或已被外部删除）时同样重指，让“最近一次”契约恢复。
+if [ "$latest_link_ok" -eq 0 ] && [ ! -e "$root/latest" ]; then
+    if [ -n "$newest_survivor" ]; then
+        if [ "$APPLY" -eq 1 ]; then
+            incident_update_latest "$root/$newest_survivor"
+            prune_log "latest -> $newest_survivor"
+            printf 'created latest: %s\n' "$newest_survivor"
+        else
+            printf 'would create latest: %s\n' "$newest_survivor"
+        fi
+    fi
+elif [ "$latest_link_ok" -eq 1 ] && ! pack_exists "$latest_name"; then
     if [ -n "$newest_survivor" ]; then
         if [ "$APPLY" -eq 1 ]; then
             incident_update_latest "$root/$newest_survivor"

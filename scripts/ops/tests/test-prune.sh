@@ -219,6 +219,39 @@ set_latest 20240102-000000-auto
 run_prune --apply
 assert_eq "$(latest_target)" "20240102-000000-auto"
 
+# latest 完全缺失时也要恢复“最近一次”契约：dry-run 只提示，apply 才创建。
+reset_case latest-missing
+make_pack 20240101-000000-auto 2048 5
+make_pack 20240102-000000-auto 2048 2
+run_prune
+assert_contains "$tmp/stdout" "would create latest: 20240102-000000-auto"
+if [ -e "$INCIDENT_ROOT/latest" ] || [ -L "$INCIDENT_ROOT/latest" ]; then
+    fail "dry-run must not create latest"
+fi
+run_prune --apply
+assert_eq "$(latest_target)" "20240102-000000-auto"
+assert_contains "$PRUNE_LOG" "latest -> 20240102-000000-auto"
+
+# 仅因容量超限（未超龄）时也按“先 auto 后 manual、各自从旧到新”删除，
+# 并保护 latest 指向的最旧 manual。
+reset_case quota-order
+make_pack 20240101-000000-manual 512000 5   # latest 指向；即便最旧也不删
+make_pack 20240102-000000-auto 512000 4
+make_pack 20240103-000000-auto 512000 3
+make_pack 20240104-000000-manual 512000 2
+make_pack 20240105-000000-manual 512000 1
+set_latest 20240101-000000-manual
+PRUNE_MAX_BYTES=100000 bash "$PRUNE" --apply >"$tmp/stdout" 2>"$tmp/stderr"
+mapfile -t order < <(plan_order "$tmp/stdout")
+expected="20240102-000000-auto 20240103-000000-auto 20240104-000000-manual 20240105-000000-manual"
+assert_eq "${order[*]}" "$expected"
+assert_dir "$INCIDENT_ROOT/20240101-000000-manual"
+assert_eq "$(latest_target)" "20240101-000000-manual"
+for name in 20240102-000000-auto 20240103-000000-auto \
+    20240104-000000-manual 20240105-000000-manual; do
+    assert_no_path "$INCIDENT_ROOT/$name"
+done
+
 # ---- 6. 非证据目录与文件不受影响 --------------------------------------------
 reset_case ignore
 make_pack 20240101-000000-auto 2048 40
