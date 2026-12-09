@@ -10,7 +10,8 @@ if grep -rIl $'\r' "$OPS_DIR" --include='*.sh'; then
     fail "ops scripts must use LF line endings"
 fi
 
-for entry in "$OPS_DIR/manual-capture.sh" "$OPS_DIR/lib/incident-common.sh"; do
+for entry in "$OPS_DIR/manual-capture.sh" "$OPS_DIR/auto-capture.sh" \
+    "$OPS_DIR/lib/incident-common.sh" "$OPS_DIR/lib/incident-sources.sh"; do
     assert_file "$entry"
 done
 

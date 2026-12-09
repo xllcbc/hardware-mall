@@ -15,6 +15,8 @@
 INCIDENT_DEFAULT_ROOT="/var/log/hardware-mall/incidents"
 # 单包应用日志导出上限：200MB。所有调用方必须复用该常量，避免默认值与兜底值漂移。
 INCIDENT_APP_LOG_MAX_BYTES=209715200
+# 采集预算耗尽时 use 的特殊退出码，避免调用方把“预算耗尽”误报成命令失败。
+INCIDENT_CAPTURE_BUDGET_EXHAUSTED=97
 INCIDENT_SUBDIRS=(host containers app db cache network)
 INCIDENT_MANIFEST_KEYS=(
     incident_id
@@ -50,6 +52,13 @@ incident_die() {
 
 incident_have() {
     command -v "$1" >/dev/null 2>&1
+}
+
+# incident_env_value <KEY> [file] — 从 .env 读取单个键，不 source，避免执行任意内容。
+incident_env_value() {
+    local key="$1" file="${2:-${ENV_FILE:-/opt/hardware-mall/.env}}"
+    [ -r "$file" ] || return 0
+    sed -n "s/^${key}=//p" "$file" | tail -1 | sed 's/^"//; s/"$//; s/^'\''//; s/'\''$//'
 }
 
 # 单行化，避免 MANIFEST 因值里的换行出现伪字段。
@@ -197,6 +206,14 @@ incident_record_truncated() {
     local pack="$1" item="$2" reason
     reason="$(incident_oneline "${3:-}")"
     incident_manifest_add "$pack" truncated "$item: $reason"
+}
+
+# incident_record_capture_failure <pack> <item> <label> <status>
+# 预算耗尽已经由 capture 包装记录过，不能重复报成命令失败。
+incident_record_capture_failure() {
+    local pack="$1" item="$2" label="$3" status="$4"
+    [ "$status" -eq "$INCIDENT_CAPTURE_BUDGET_EXHAUSTED" ] && return 0
+    incident_record_missing "$pack" "$item" "$label（退出码 $status）"
 }
 
 # incident_capture <pack> <relative file> <timeout seconds> <command...>
