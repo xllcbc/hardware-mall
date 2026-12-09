@@ -26,7 +26,12 @@ make_stub "$tmp/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >> "$STUB_CALLS"
 case "$1" in
-  ps) printf 'NAMES\tIMAGE\tSTATUS\tPORTS\nhw-backend\thw-backend:test\tUp 1 hour\t8080/tcp\n' ;;
+  ps)
+    case "$*" in
+      *'{{.Names}}'*) printf 'hw-backend\nhw-admin\n' ;;
+      *) printf 'NAMES\tIMAGE\tSTATUS\tPORTS\nhw-backend\thw-backend:test\tUp 1 hour\t8080/tcp\nhw-admin\thw-admin:test\tUp 1 hour\t80/tcp\n' ;;
+    esac
+    ;;
   stats) printf 'hw-backend\t0.1%%\t100MiB / 2GiB\n' ;;
   inspect)
     case "$*" in
@@ -84,7 +89,7 @@ for file in \
     host/system.txt host/journal-window.txt host/journal-boots.txt \
     host/kernel-previous-boot.log host/sar/sa09 \
     containers/ps.txt containers/hw-backend-inspect.json \
-    containers/hw-backend.log containers/hw-admin.log containers/hw-redis.log \
+    containers/hw-backend.log containers/hw-admin.log \
     app/application.log app/log-files.txt app/window.txt \
     db/status.txt db/processlist.txt db/innodb-status.txt \
     cache/info.txt cache/clients.txt cache/slowlog.txt \
@@ -100,6 +105,9 @@ for item in journal sar docker mysql redis app-logs; do
     fi
 done
 assert_contains "$pack/MANIFEST.txt" "image_tags: hw-backend:test"
+# 只发现真实存在的容器，不得把不存在的 hw-redis 误报为缺失。
+assert_no_path "$pack/containers/hw-redis.log"
+assert_not_contains "$pack/missing.txt" "container:hw-redis"
 
 # 时间窗必须传给 journalctl 和 docker logs。
 assert_contains "$STUB_CALLS" "journalctl --since 2026-12-09T10:00:00"

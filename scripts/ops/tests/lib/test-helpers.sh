@@ -66,6 +66,19 @@ make_stub() {
     chmod +x "$path"
 }
 
+# 把所有外部系统命令指向不存在的路径，保证契约测试不碰真实主机。
+isolate_external_tools() {
+    local base="$1"
+    export DOCKER_BIN="$base/no-docker"
+    export JOURNALCTL_BIN="$base/no-journalctl"
+    export MYSQL_BIN="$base/no-mysql"
+    export REDIS_CLI_BIN="$base/no-redis-cli"
+    export SS_BIN="$base/no-ss"
+    export IP_BIN="$base/no-ip"
+    export CONNTRACK_BIN="$base/no-conntrack"
+    export ENV_FILE="$base/no-env"
+}
+
 # stub 命令把每次调用的参数追加到 $STUB_CALLS，供行为断言使用。
 make_recording_stub() {
     local path="$1" name="$2"

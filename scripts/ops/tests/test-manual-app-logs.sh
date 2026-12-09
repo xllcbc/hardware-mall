@@ -9,16 +9,10 @@ tmp="$(mktemp_dir)"
 trap 'rm -rf "$tmp"' EXIT
 
 export INCIDENT_ROOT="$tmp/incidents"
-export DOCKER_BIN="$tmp/no-docker"
-export JOURNALCTL_BIN="$tmp/no-journalctl"
-export MYSQL_BIN="$tmp/no-mysql"
-export REDIS_CLI_BIN="$tmp/no-redis-cli"
-export SS_BIN="$tmp/no-ss"
-export CONNTRACK_BIN="$tmp/no-conntrack"
-export ENV_FILE="$tmp/no-env"
-export SAR_DIR="$tmp/no-sar"
 export APP_LOG_DIR="$tmp/app-logs"
 export APP_LOG_MAX_BYTES=30
+export SAR_DIR="$tmp/no-sar"
+isolate_external_tools "$tmp"
 
 mkdir -p "$APP_LOG_DIR"
 
@@ -62,9 +56,10 @@ total="$(find "$pack/app" -maxdepth 1 -type f -name 'application*' -printf '%s\n
     | awk '{s+=$1} END{print s}')"
 [ "$total" -le 30 ] || fail "app export exceeded cap: $total bytes"
 
-assert_contains "$pack/app/log-files.txt" "yes: 原 34 字节，保留尾部 $remaining 字节"
+assert_contains "$pack/app/log-files.txt" "yes: 原 34 字节，保留尾部 $remaining 字节；gzip 尾部不可解压"
 assert_contains "$pack/MANIFEST.txt" "truncated:"
 grep -Eq '^  - app/application\.2026-12-09\.0\.log\.gz: .+' "$pack/MANIFEST.txt" \
     || fail "MANIFEST did not record the truncated app log"
+assert_contains "$pack/MANIFEST.txt" "gzip 尾部不可解压"
 
 echo "PASS: app logs are windowed, capped and truncation is recorded"

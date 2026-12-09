@@ -13,6 +13,8 @@
 # 以独立段落输出，缺失项必须带原因。
 
 INCIDENT_DEFAULT_ROOT="/var/log/hardware-mall/incidents"
+# 单包应用日志导出上限：200MB。所有调用方必须复用该常量，避免默认值与兜底值漂移。
+INCIDENT_APP_LOG_MAX_BYTES=209715200
 INCIDENT_SUBDIRS=(host containers app db cache network)
 INCIDENT_MANIFEST_KEYS=(
     incident_id
@@ -62,6 +64,17 @@ incident_sha256() {
         sha256sum "$file" | awk '{print $1}'
     elif incident_have shasum; then
         shasum -a 256 "$file" | awk '{print $1}'
+    else
+        printf 'unknown\n'
+    fi
+}
+
+# 对多个采集器文件生成一个稳定的组合摘要（按传入顺序）。
+incident_sha256_combined() {
+    if incident_have sha256sum; then
+        sha256sum "$@" | sha256sum | awk '{print $1}'
+    elif incident_have shasum; then
+        shasum -a 256 "$@" | shasum -a 256 | awk '{print $1}'
     else
         printf 'unknown\n'
     fi
@@ -247,7 +260,7 @@ incident_write_notes() {
 
 ## 行动项
 
-- [ ] 
+- [ ]
 
 ## 验证
 

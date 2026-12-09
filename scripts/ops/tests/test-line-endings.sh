@@ -14,4 +14,9 @@ for entry in "$OPS_DIR/manual-capture.sh" "$OPS_DIR/lib/incident-common.sh"; do
     assert_file "$entry"
 done
 
-echo "PASS: ops scripts use LF line endings"
+# 所有 ops shell 文件必须通过 bash -n。
+while IFS= read -r -d '' file; do
+    bash -n "$file" || fail "bash -n failed: $file"
+done < <(find "$OPS_DIR" -type f -name '*.sh' -print0)
+
+echo "PASS: ops scripts use LF line endings and pass bash -n"
