@@ -5,18 +5,21 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-OPS_DIR="$(cd "$HERE/.." && pwd)"
+REPO_OPS="$(cd "$HERE/.." && pwd)"
 . "$HERE/lib/test-helpers.sh"
 
-INSTALL="$OPS_DIR/install-ops.sh"
-REPO_OPS="$OPS_DIR"
+INSTALL="$REPO_OPS/install-ops.sh"
 REAL_LOGROTATE="$(command -v logrotate || true)"
+REAL_STAT="$(command -v stat || true)"
 [ -n "$REAL_LOGROTATE" ] || fail "logrotate is required to validate the generated config"
+[ -n "$REAL_STAT" ] || fail "stat is required by the installer self-check"
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf "$tmp"' EXIT
 
-CRON_BEGIN="# BEGIN hardware-mall ops"
+# 标记行是脚本与用户 crontab 之间的契约，测试按整行比对，避免脚本改了标记
+# 但子串断言仍然通过。
+CRON_BEGIN="# BEGIN hardware-mall ops (managed by scripts/ops/install-ops.sh)"
 CRON_END="# END hardware-mall ops"
 
 # 每个场景独立的日志目录、crontab 备份文件与 stub 目录，互不影响。
@@ -33,6 +36,7 @@ reset_case() {
     export DOCKER_BIN="$CASE/bin/docker"
     export CURL_BIN="$CASE/bin/curl"
     export LOGROTATE_BIN="$CASE/bin/logrotate"
+    export STAT_BIN="$CASE/bin/stat"
     export STUB_UID_FILE="$CASE/uid"
     printf '0\n' > "$STUB_UID_FILE"
     : > "$STUB_CALLS"
@@ -70,6 +74,11 @@ STUB
 printf 'logrotate %s\n' "\$*" >> "\${STUB_CALLS:?}"
 exec "$REAL_LOGROTATE" "\$@"
 STUB
+
+    make_stub "$STAT_BIN" <<STUB
+#!/usr/bin/env bash
+exec "$REAL_STAT" "\$@"
+STUB
 }
 
 run_install() {
@@ -78,6 +87,20 @@ run_install() {
 
 count_line_containing() {
     grep -cF -- "$1" "$2" 2>/dev/null || true
+}
+
+count_exact_line() {
+    grep -cxF -- "$1" "$2" 2>/dev/null || true
+}
+
+cron_capture_line() {
+    printf '* * * * * %s/auto-capture.sh >> %s/watchdog.log 2>&1\n' \
+        "$REPO_OPS" "$LOG_DIR" | tr -d '\n'
+}
+
+cron_prune_line() {
+    printf '30 4 * * * %s/prune-evidence.sh --apply >> %s/prune.log 2>&1\n' \
+        "$REPO_OPS" "$LOG_DIR" | tr -d '\n'
 }
 
 crontab_writes() {
@@ -95,10 +118,10 @@ assert_eq "$(crontab_writes)" "0"
 assert_contains "$tmp/stdout" "logrotate_conf=$LOGROTATE_CONF"
 assert_contains "$tmp/stdout" "$CRON_BEGIN"
 assert_contains "$tmp/stdout" "$CRON_END"
-assert_contains "$tmp/stdout" "$OPS_DIR/auto-capture.sh"
+assert_contains "$tmp/stdout" "$REPO_OPS/auto-capture.sh"
 assert_contains "$tmp/stdout" "$LOG_DIR/watchdog.log"
 assert_contains "$tmp/stdout" "30 4 * * *"
-assert_contains "$tmp/stdout" "$OPS_DIR/prune-evidence.sh --apply"
+assert_contains "$tmp/stdout" "$REPO_OPS/prune-evidence.sh --apply"
 assert_contains "$tmp/stdout" "$LOG_DIR/prune.log"
 # 三条运行时日志都必须出现在将要写入的 logrotate 内容里。
 assert_contains "$tmp/stdout" "$LOG_DIR/backup.log"
@@ -124,11 +147,11 @@ assert_contains "$tmp/stdout" "self-check"
 assert_contains "$STUB_CALLS" "logrotate -d"
 
 # 标记块、两条 cron 行都只出现一次，原有无关任务保留。
-assert_eq "$(count_line_containing "$CRON_BEGIN" "$CRONTAB_STORE")" "1"
-assert_eq "$(count_line_containing "$CRON_END" "$CRONTAB_STORE")" "1"
-assert_eq "$(count_line_containing "$OPS_DIR/auto-capture.sh" "$CRONTAB_STORE")" "1"
-assert_eq "$(count_line_containing "$OPS_DIR/prune-evidence.sh --apply" "$CRONTAB_STORE")" "1"
-assert_eq "$(count_line_containing "/usr/local/bin/other-job" "$CRONTAB_STORE")" "1"
+assert_eq "$(count_exact_line "$CRON_BEGIN" "$CRONTAB_STORE")" "1"
+assert_eq "$(count_exact_line "$CRON_END" "$CRONTAB_STORE")" "1"
+assert_eq "$(count_exact_line "$(cron_capture_line)" "$CRONTAB_STORE")" "1"
+assert_eq "$(count_exact_line "$(cron_prune_line)" "$CRONTAB_STORE")" "1"
+assert_eq "$(count_exact_line "15 2 * * * /usr/local/bin/other-job" "$CRONTAB_STORE")" "1"
 
 conf_sum="$(sha256sum "$LOGROTATE_CONF" | awk '{print $1}')"
 cp "$CRONTAB_STORE" "$tmp/crontab.first"
@@ -137,9 +160,9 @@ run_install --apply || fail "second --apply must exit 0"
 assert_eq "$(sha256sum "$LOGROTATE_CONF" | awk '{print $1}')" "$conf_sum"
 cmp -s "$CRONTAB_STORE" "$tmp/crontab.first" \
     || fail "second --apply must not modify the cron block"
-assert_eq "$(count_line_containing "$CRON_BEGIN" "$CRONTAB_STORE")" "1"
-assert_eq "$(count_line_containing "$OPS_DIR/auto-capture.sh" "$CRONTAB_STORE")" "1"
-assert_contains "$tmp/stdout" "already up to date" || true
+assert_eq "$(count_exact_line "$CRON_BEGIN" "$CRONTAB_STORE")" "1"
+assert_eq "$(count_exact_line "$(cron_capture_line)" "$CRONTAB_STORE")" "1"
+assert_contains "$tmp/stdout" "root crontab 已是最新"
 
 # 已存在但权限过宽的日志目录必须被收紧到 0700。
 reset_case mode-fix
@@ -171,6 +194,8 @@ if run_install; then
     fail "missing docker must fail self-check"
 fi
 assert_contains "$tmp/stderr" "docker"
+# dry-run 仍然先输出计划，避免前置条件问题把预览也一起吞掉。
+assert_contains "$tmp/stdout" "$CRON_BEGIN"
 assert_no_path "$LOG_DIR"
 
 reset_case missing-curl
@@ -221,7 +246,39 @@ if run_install --apply; then
 fi
 assert_contains "$tmp/stderr" "cron"
 
-# ---- 8. CLI 契约与语法检查 ---------------------------------------------------
+# ---- 8. 读取 crontab 失败时不能当成空表覆盖用户任务 --------------------------
+reset_case cron-read-error
+printf '15 2 * * * /usr/local/bin/other-job\n' > "$CRONTAB_STORE"
+cp "$CRONTAB_STORE" "$tmp/crontab.before"
+make_stub "$CRONTAB_BIN" <<'STUB'
+#!/usr/bin/env bash
+printf 'crontab %s\n' "$*" >> "${STUB_CALLS:?}"
+case "${1-}" in
+    -l) printf 'crontab: permission denied\n' >&2; exit 1 ;;
+    -) cat > "${CRONTAB_STORE:?}" ;;
+esac
+STUB
+if run_install --apply; then
+    fail "crontab read failure must abort the install"
+fi
+assert_contains "$tmp/stderr" "读取 root crontab 失败"
+cmp -s "$CRONTAB_STORE" "$tmp/crontab.before" \
+    || fail "crontab read failure must not overwrite the existing crontab"
+assert_no_path "$LOG_DIR"
+
+# ---- 9. 残缺的标记块先失败，不误删其后的用户任务 ----------------------------
+reset_case cron-malformed
+printf '%s\n15 2 * * * /usr/local/bin/other-job\n' "$CRON_BEGIN" > "$CRONTAB_STORE"
+cp "$CRONTAB_STORE" "$tmp/crontab.before"
+if run_install --apply; then
+    fail "malformed cron marker block must abort the install"
+fi
+assert_contains "$tmp/stderr" "标记块不完整"
+cmp -s "$CRONTAB_STORE" "$tmp/crontab.before" \
+    || fail "malformed cron markers must not delete later cron entries"
+assert_no_path "$LOG_DIR"
+
+# ---- 10. CLI 契约与语法检查 --------------------------------------------------
 if bash "$INSTALL" --bogus >/dev/null 2>&1; then
     fail "unknown argument must fail"
 fi
