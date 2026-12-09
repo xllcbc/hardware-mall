@@ -135,7 +135,7 @@ reset_case age-override
 make_pack 20240101-000000-auto 2048 3
 make_pack 20240102-000000-auto 2048 1
 set_latest 20240102-000000-auto
-PRUNE_RETENTION_DAYS=2 run_prune --apply
+PRUNE_RETENTION_DAYS=2 bash "$PRUNE" --apply >"$tmp/stdout" 2>"$tmp/stderr"
 assert_no_path "$INCIDENT_ROOT/20240101-000000-auto"
 assert_dir "$INCIDENT_ROOT/20240102-000000-auto"
 
@@ -145,23 +145,23 @@ make_pack 20240101-000000-auto 614400 3
 make_pack 20240102-000000-auto 614400 2
 make_pack 20240103-000000-auto 614400 1
 set_latest 20240103-000000-auto
-PRUNE_MAX_BYTES=1048576 run_prune --apply
+PRUNE_MAX_BYTES=1048576 bash "$PRUNE" --apply >"$tmp/stdout" 2>"$tmp/stderr"
 assert_no_path "$INCIDENT_ROOT/20240101-000000-auto"
 assert_no_path "$INCIDENT_ROOT/20240102-000000-auto"
 assert_dir "$INCIDENT_ROOT/20240103-000000-auto"
-# 总量按整个包累计（含嵌套文件），删除后必须在上限内。
+# 总量按整个包累计（含嵌套文件）：每个假包 614400 + 1024 字节。
+# 期望值直接来自测试夹具定义，不复用脚本的计算方式。
 total="$(sed -n 's/^summary: total_bytes=\([0-9]*\) .*/\1/p' "$tmp/stdout")"
 remaining="$(sed -n 's/^summary: .*remaining_bytes=\([0-9]*\) .*/\1/p' "$tmp/stdout")"
-[ -n "$total" ] && [ -n "$remaining" ] || fail "summary must report totals"
-[ "$total" -ge 1843200 ] || fail "total_bytes must include nested files: $total"
-[ "$remaining" -le 1048576 ] || fail "remaining_bytes over limit: $remaining"
+assert_eq "$total" "1846272"
+assert_eq "$remaining" "615424"
 
 # 容量刚好够时（上限 2MB）不因容量删除任何包。
 reset_case quota-ok
 make_pack 20240101-000000-auto 614400 3
 make_pack 20240102-000000-auto 614400 2
 set_latest 20240102-000000-auto
-PRUNE_MAX_BYTES=2097152 run_prune --apply
+PRUNE_MAX_BYTES=2097152 bash "$PRUNE" --apply >"$tmp/stdout" 2>"$tmp/stderr"
 assert_dir "$INCIDENT_ROOT/20240101-000000-auto"
 assert_dir "$INCIDENT_ROOT/20240102-000000-auto"
 assert_contains "$tmp/stdout" "nothing to delete"
@@ -173,12 +173,21 @@ make_pack 20240102-000000-auto 4096 50
 make_pack 20240103-000000-auto 4096 40
 set_latest 20240101-000000-auto
 # 同时触发超龄与超量：latest 目标仍然必须保留。
-PRUNE_MAX_BYTES=1 run_prune --apply
+PRUNE_MAX_BYTES=1 bash "$PRUNE" --apply >"$tmp/stdout" 2>"$tmp/stderr"
 assert_dir "$INCIDENT_ROOT/20240101-000000-auto"
 assert_eq "$(latest_target)" "20240101-000000-auto"
 assert_no_path "$INCIDENT_ROOT/20240102-000000-auto"
 assert_no_path "$INCIDENT_ROOT/20240103-000000-auto"
 assert_contains "$tmp/stdout" "kept latest: 20240101-000000-auto"
+
+# latest 目标写成带尾随斜杠的形式时仍然受保护（不能因解析成空名字而误删）。
+reset_case latest-trailing-slash
+make_pack 20240101-000000-auto 4096 90
+make_pack 20240102-000000-auto 4096 50
+set_latest 20240101-000000-auto/
+PRUNE_MAX_BYTES=1 bash "$PRUNE" --apply >"$tmp/stdout" 2>"$tmp/stderr"
+assert_dir "$INCIDENT_ROOT/20240101-000000-auto"
+assert_no_path "$INCIDENT_ROOT/20240102-000000-auto"
 
 # ---- 5. latest 目标丢失后重指最新包 -----------------------------------------
 reset_case repoint
@@ -223,6 +232,12 @@ assert_no_path "$INCIDENT_ROOT/20240101-000000-auto"
 
 # ---- 7. CLI 契约 ------------------------------------------------------------
 reset_case cli
+# 默认值与共享契约一致，避免脚本与测试各写一份 30 天 / 1GB。
+# shellcheck disable=SC1091
+. "$OPS_DIR/lib/incident-common.sh"
+assert_eq "$INCIDENT_PRUNE_RETENTION_DAYS" "30"
+assert_eq "$INCIDENT_PRUNE_MAX_BYTES" "1073741824"
+assert_eq "$INCIDENT_PRUNE_LOG_FILE" "/var/log/hardware-mall/prune.log"
 if bash "$PRUNE" --bogus >/dev/null 2>&1; then
     fail "unknown argument must fail"
 fi

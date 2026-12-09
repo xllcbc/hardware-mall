@@ -29,9 +29,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib/incident-common.sh
 . "$SCRIPT_DIR/lib/incident-common.sh"
 
-RETENTION_DAYS="${PRUNE_RETENTION_DAYS:-30}"
-MAX_BYTES="${PRUNE_MAX_BYTES:-1073741824}"
-LOG_FILE="${PRUNE_LOG:-/var/log/hardware-mall/prune.log}"
+RETENTION_DAYS="${PRUNE_RETENTION_DAYS:-$INCIDENT_PRUNE_RETENTION_DAYS}"
+MAX_BYTES="${PRUNE_MAX_BYTES:-$INCIDENT_PRUNE_MAX_BYTES}"
+LOG_FILE="${PRUNE_LOG:-$INCIDENT_PRUNE_LOG_FILE}"
 APPLY=0
 
 usage() {
@@ -63,8 +63,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-RETENTION_DAYS="$(int_or_default "$RETENTION_DAYS" 30)"
-MAX_BYTES="$(int_or_default "$MAX_BYTES" 1073741824)"
+RETENTION_DAYS="$(int_or_default "$RETENTION_DAYS" "$INCIDENT_PRUNE_RETENTION_DAYS")"
+MAX_BYTES="$(int_or_default "$MAX_BYTES" "$INCIDENT_PRUNE_MAX_BYTES")"
 
 root="$(incident_root)"
 now_epoch="$(date +%s)"
@@ -117,6 +117,8 @@ latest_link_ok=0
 if [ -L "$root/latest" ]; then
     latest_link_ok=1
     latest_name="$(readlink -- "$root/latest" 2>/dev/null || true)"
+    # 去掉尾随斜杠后再取末段，避免 'latest -> <pack>/' 被当成空目标而失去保护。
+    latest_name="$(printf '%s' "$latest_name" | sed 's:/*$::')"
     latest_name="${latest_name##*/}"
 fi
 
