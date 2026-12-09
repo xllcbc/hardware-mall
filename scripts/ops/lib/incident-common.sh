@@ -52,6 +52,13 @@ incident_have() {
     command -v "$1" >/dev/null 2>&1
 }
 
+# incident_env_value <KEY> [file] — 从 .env 读取单个键，不 source，避免执行任意内容。
+incident_env_value() {
+    local key="$1" file="${2:-${ENV_FILE:-/opt/hardware-mall/.env}}"
+    [ -r "$file" ] || return 0
+    sed -n "s/^${key}=//p" "$file" | tail -1 | sed 's/^"//; s/"$//; s/^'\''//; s/'\''$//'
+}
+
 # 单行化，避免 MANIFEST 因值里的换行出现伪字段。
 incident_oneline() {
     local value="${1-}"

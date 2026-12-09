@@ -66,9 +66,7 @@ trap finalize_on_exit EXIT
 
 # env_value <KEY> [file] — 从不 source .env，避免执行任意内容。
 env_value() {
-    local key="$1" file="${2:-$ENV_FILE}"
-    [ -r "$file" ] || return 0
-    sed -n "s/^${key}=//p" "$file" | tail -1 | sed 's/^"//; s/"$//; s/^'\''//; s/'\''$//'
+    incident_env_value "$1" "${2:-$ENV_FILE}"
 }
 
 capture_host_snapshot() {
