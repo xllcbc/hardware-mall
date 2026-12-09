@@ -13,6 +13,7 @@
 #   APP_LOG_MAX_BYTES     应用日志导出上限，默认 209715200 (200MB)
 #   MYSQL_BIN / REDIS_CLI_BIN / DOCKER_BIN / JOURNALCTL_BIN / SS_BIN / CONNTRACK_BIN
 #                         外部命令路径，供测试与非常规安装覆盖
+#   SAR_DIR               sar 原始文件目录，默认依次尝试 /var/log/sysstat、/var/log/sa
 #   ENV_FILE              默认 /opt/hardware-mall/.env
 #
 # 只读采集：不重启、不停止、不删除任何容器或主机服务。不接入 CI。
@@ -30,8 +31,352 @@ CONTAINERS="${CONTAINERS:-hw-backend hw-admin hw-redis}"
 APP_LOG_CONTAINER="${APP_LOG_CONTAINER:-hw-backend}"
 APP_LOG_CONTAINER_DIR="${APP_LOG_CONTAINER_DIR:-/var/log/hardware-mall}"
 
+DOCKER_BIN="${DOCKER_BIN:-docker}"
+JOURNALCTL_BIN="${JOURNALCTL_BIN:-journalctl}"
+MYSQL_BIN="${MYSQL_BIN:-mysql}"
+REDIS_CLI_BIN="${REDIS_CLI_BIN:-redis-cli}"
+SS_BIN="${SS_BIN:-ss}"
+CONNTRACK_BIN="${CONNTRACK_BIN:-conntrack}"
+
 usage() {
     sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# env_value <KEY> [file] — 从不 source .env，避免执行任意内容。
+env_value() {
+    local key="$1" file="${2:-$ENV_FILE}"
+    [ -r "$file" ] || return 0
+    sed -n "s/^${key}=//p" "$file" | tail -1 | sed 's/^"//; s/"$//; s/^'\''//; s/'\''$//'
+}
+
+capture_host_snapshot() {
+    local pack="$1"
+    local out="$pack/host/system.txt"
+    {
+        printf 'collected_at: '; date -Is
+        printf 'uptime: '; uptime
+        printf '\n--- uname ---\n'; uname -a
+        printf '\n--- loadavg ---\n'; cat /proc/loadavg
+        printf '\n--- free ---\n'; free -h
+        printf '\n--- df ---\n'; df -h
+        printf '\n--- df inode ---\n'; df -i
+        printf '\n--- vmstat ---\n'; vmstat 1 3
+        printf '\n--- pressure ---\n'
+        for p in /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory; do
+            [ -r "$p" ] && { printf '%s:\n' "$p"; cat "$p"; }
+        done
+        printf '\n--- top rss ---\n'; ps -eo pid,ppid,rss,pcpu,comm --sort=-rss | head -20
+    } > "$out" 2>&1 || true
+    incident_record_included "$pack" host/system.txt
+}
+
+capture_host() {
+    local pack="$1" journal_bin="$JOURNALCTL_BIN" sar_dir status
+    capture_host_snapshot "$pack"
+
+    if ! incident_have "$journal_bin"; then
+        incident_record_missing "$pack" journal "journalctl 不可用（$journal_bin）"
+    else
+        if incident_capture "$pack" host/journal-window.txt 60 \
+            "$journal_bin" --since "$window_start" --until "$window_end" \
+            --no-pager --output=short-iso; then
+            incident_record_included "$pack" host/journal-window.txt
+        else
+            status=$?
+            incident_record_missing "$pack" journal "journalctl 采集失败（退出码 $status）"
+        fi
+        if incident_capture "$pack" host/journal-boots.txt 20 \
+            "$journal_bin" --list-boots --no-pager; then
+            incident_record_included "$pack" host/journal-boots.txt
+        else
+            incident_record_missing "$pack" journal-boots \
+                "journalctl --list-boots 失败（退出码 $?）"
+        fi
+        if incident_capture "$pack" host/kernel-previous-boot.log 30 \
+            "$journal_bin" -k -b -1 --no-pager; then
+            incident_record_included "$pack" host/kernel-previous-boot.log
+        else
+            incident_record_missing "$pack" kernel-previous-boot \
+                "没有上一轮内核日志或读取失败（退出码 $?）"
+        fi
+    fi
+
+    if incident_capture "$pack" host/cron.txt 15 sh -c \
+        'crontab -l 2>&1 || true; printf "\n--- /etc/cron.d ---\n"; ls -l /etc/cron.d 2>&1 || true'; then
+        incident_record_included "$pack" host/cron.txt
+    fi
+
+    if [ -n "${SAR_DIR:-}" ]; then
+        sar_dir="$SAR_DIR"
+    elif [ -d /var/log/sysstat ]; then
+        sar_dir=/var/log/sysstat
+    else
+        sar_dir=/var/log/sa
+    fi
+    if [ ! -d "$sar_dir" ]; then
+        incident_record_missing "$pack" sar "未找到 sar 原始文件目录（$sar_dir）"
+    else
+        mkdir -p "$pack/host/sar"
+        local copied=0 file base
+        while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            if cp -a "$file" "$pack/host/sar/$base" 2>/dev/null; then
+                incident_record_included "$pack" "host/sar/$base"
+                copied=$((copied + 1))
+            fi
+        done < <(find "$sar_dir" -maxdepth 1 -type f \
+            \( -name 'sa[0-9]*' -o -name 'sar[0-9]*' \) -print0 2>/dev/null)
+        if [ "$copied" -eq 0 ]; then
+            incident_record_missing "$pack" sar "sar 目录存在但没有原始数据文件（$sar_dir）"
+        fi
+    fi
+}
+
+capture_containers() {
+    local pack="$1" docker_bin="$DOCKER_BIN" status container
+    if ! incident_have "$docker_bin"; then
+        incident_record_missing "$pack" docker "docker CLI 不可用（$docker_bin）"
+        return 0
+    fi
+
+    if incident_capture "$pack" containers/ps.txt 20 \
+        "$docker_bin" ps -a --no-trunc --format \
+        'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'; then
+        incident_record_included "$pack" containers/ps.txt
+    else
+        status=$?
+        incident_record_missing "$pack" docker "docker ps 失败（退出码 $status）"
+        return 0
+    fi
+
+    if incident_capture "$pack" containers/stats.txt 20 "$docker_bin" stats --no-stream; then
+        incident_record_included "$pack" containers/stats.txt
+    fi
+
+    for container in $CONTAINERS; do
+        if incident_capture "$pack" "containers/$container-inspect.json" 20 \
+            "$docker_bin" inspect "$container"; then
+            incident_record_included "$pack" "containers/$container-inspect.json"
+        else
+            status=$?
+            incident_record_missing "$pack" "container:$container" \
+                "docker inspect 失败（退出码 $status）"
+            continue
+        fi
+        if incident_capture "$pack" "containers/$container.log" 30 \
+            "$docker_bin" logs --since "$window_start" --until "$window_end" \
+            --tail 50000 "$container"; then
+            incident_record_included "$pack" "containers/$container.log"
+        else
+            status=$?
+            incident_record_missing "$pack" "container-log:$container" \
+                "docker logs 失败（退出码 $status）"
+        fi
+    done
+}
+
+resolve_app_log_dir() {
+    local docker_bin="$DOCKER_BIN" source
+    if [ -n "${APP_LOG_DIR:-}" ]; then
+        printf '%s\n' "$APP_LOG_DIR"
+        return 0
+    fi
+    if incident_have "$docker_bin"; then
+        source="$("$docker_bin" inspect -f \
+            "{{range .Mounts}}{{if eq .Destination \"$APP_LOG_CONTAINER_DIR\"}}{{.Source}}{{end}}{{end}}" \
+            "$APP_LOG_CONTAINER" 2>/dev/null || true)"
+        if [ -n "$source" ]; then
+            printf '%s\n' "$source"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+capture_app_logs() {
+    local pack="$1" source name mtime size remaining copied truncated total_files=0
+    local max_bytes="$APP_LOG_MAX_BYTES"
+
+    case "$max_bytes" in
+        ''|*[!0-9]*) max_bytes=209715200 ;;
+    esac
+
+    source="$(resolve_app_log_dir)" || source=""
+    if [ -z "$source" ] || [ ! -d "$source" ]; then
+        incident_record_missing "$pack" app-logs \
+            "应用日志目录不可用（${source:-未解析到 docker 卷}）"
+        printf 'window_start: %s\nwindow_end: %s\nsource: %s\n' \
+            "$window_start" "$window_end" "${source:-unresolved}" > "$pack/app/window.txt"
+        return 0
+    fi
+
+    printf 'window_start: %s\nwindow_end: %s\nsource: %s\nmax_bytes: %s\n' \
+        "$window_start" "$window_end" "$source" "$max_bytes" > "$pack/app/window.txt"
+    incident_record_included "$pack" app/window.txt
+
+    printf 'file\tsize\tmtime\ttruncated\n' > "$pack/app/log-files.txt"
+    copied=0
+    while IFS=$'\t' read -r mtime size name; do
+        [ -n "$name" ] || continue
+        # 当前 application.log 始终保留；轮转文件只保留窗口前后各 1 小时内的。
+        if [ "$name" != "application.log" ]; then
+            local mtime_epoch="${mtime%.*}"
+            if [ "$mtime_epoch" -lt $((since_epoch - 3600)) ] \
+                || [ "$mtime_epoch" -gt $((until_epoch + 3600)) ]; then
+                continue
+            fi
+        fi
+        total_files=$((total_files + 1))
+        remaining=$((max_bytes - copied))
+        if [ "$remaining" -le 0 ]; then
+            truncated="skipped: 已达 ${max_bytes} 字节上限"
+            printf '%s\t%s\t%s\t%s\n' "$name" "$size" "$mtime" "$truncated" >> "$pack/app/log-files.txt"
+            incident_record_truncated "$pack" "app/$name" "未复制：已达 ${max_bytes} 字节上限"
+            continue
+        fi
+        if [ "$size" -le "$remaining" ]; then
+            cp -p "$source/$name" "$pack/app/$name"
+            truncated="no"
+            copied=$((copied + size))
+        else
+            tail -c "$remaining" "$source/$name" > "$pack/app/$name"
+            truncated="yes: 原 ${size} 字节，保留尾部 ${remaining} 字节"
+            copied=$((copied + remaining))
+            incident_record_truncated "$pack" "app/$name" \
+                "原 ${size} 字节，保留尾部 ${remaining} 字节（上限 ${max_bytes}）"
+        fi
+        printf '%s\t%s\t%s\t%s\n' "$name" "$size" "$mtime" "$truncated" >> "$pack/app/log-files.txt"
+        incident_record_included "$pack" "app/$name"
+    done < <(find "$source" -maxdepth 1 -type f \
+        \( -name 'application.log' -o -name 'application.*' \) \
+        -printf '%T@\t%s\t%f\n' 2>/dev/null | sort -t $'\t' -k1,1nr)
+
+    incident_record_included "$pack" app/log-files.txt
+    if [ "$total_files" -eq 0 ]; then
+        incident_record_missing "$pack" app-logs "目录内没有 application.log 或轮转文件（$source）"
+    fi
+}
+
+capture_db() {
+    local pack="$1" status
+    local mysql_bin="$MYSQL_BIN"
+    local db_host db_port db_name db_user db_pass
+    db_host="${DB_HOST:-$(env_value DB_HOST)}"; db_host="${db_host:-127.0.0.1}"
+    db_port="${DB_PORT:-$(env_value DB_PORT)}"; db_port="${db_port:-3306}"
+    db_name="${DB_NAME:-$(env_value DB_NAME)}"; db_name="${db_name:-hardware_mall}"
+    db_user="${DB_USERNAME:-$(env_value DB_USERNAME)}"; db_user="${db_user:-hardware_mall}"
+    db_pass="${MYSQL_PWD:-${DB_PASSWORD:-$(env_value DB_PASSWORD)}}"
+
+    if ! incident_have "$mysql_bin"; then
+        incident_record_missing "$pack" mysql "mysql 客户端不可用（$mysql_bin）"
+        return 0
+    fi
+    if [ -z "$db_pass" ]; then
+        incident_record_missing "$pack" mysql "缺少 DB_PASSWORD / MYSQL_PWD"
+        return 0
+    fi
+
+    local -a args=(--protocol=TCP -h "$db_host" -P "$db_port" -u "$db_user" "$db_name")
+    if MYSQL_PWD="$db_pass" incident_capture "$pack" db/status.txt 30 \
+        "$mysql_bin" "${args[@]}" -e \
+        "SHOW GLOBAL STATUS; SHOW VARIABLES WHERE Variable_name IN ('version','max_connections','innodb_buffer_pool_size','log_bin','binlog_expire_logs_seconds');"; then
+        incident_record_included "$pack" db/status.txt
+    else
+        status=$?
+        incident_record_missing "$pack" mysql "mysql 查询失败（退出码 $status）"
+        return 0
+    fi
+
+    if MYSQL_PWD="$db_pass" incident_capture "$pack" db/processlist.txt 20 \
+        "$mysql_bin" "${args[@]}" -e "SHOW FULL PROCESSLIST;"; then
+        incident_record_included "$pack" db/processlist.txt
+    else
+        incident_record_missing "$pack" mysql-processlist "SHOW FULL PROCESSLIST 失败（退出码 $?）"
+    fi
+    if MYSQL_PWD="$db_pass" incident_capture "$pack" db/innodb-status.txt 20 \
+        "$mysql_bin" "${args[@]}" -e "SHOW ENGINE INNODB STATUS\\G"; then
+        incident_record_included "$pack" db/innodb-status.txt
+    else
+        incident_record_missing "$pack" mysql-innodb "SHOW ENGINE INNODB STATUS 失败（退出码 $?）"
+    fi
+
+    local slow_log="${MYSQL_SLOW_LOG:-/var/log/mysql/slow.log}"
+    if [ -r "$slow_log" ]; then
+        tail -n 5000 "$slow_log" > "$pack/db/slow-log.tail" 2>/dev/null || true
+        incident_record_included "$pack" db/slow-log.tail
+    else
+        incident_record_missing "$pack" mysql-slow-log "慢查询日志不可读（$slow_log）"
+    fi
+}
+
+capture_cache() {
+    local pack="$1" status
+    local redis_bin="$REDIS_CLI_BIN"
+    local redis_host redis_port redis_pass
+    redis_host="${REDIS_HOST:-$(env_value REDIS_HOST)}"; redis_host="${redis_host:-127.0.0.1}"
+    redis_port="${REDIS_PORT:-$(env_value REDIS_PORT)}"; redis_port="${redis_port:-6379}"
+    redis_pass="${REDIS_PASSWORD:-$(env_value REDIS_PASSWORD)}"
+
+    if ! incident_have "$redis_bin"; then
+        incident_record_missing "$pack" redis "redis-cli 不可用（$redis_bin）"
+        return 0
+    fi
+
+    local -a args=(-h "$redis_host" -p "$redis_port")
+    if [ -n "$redis_pass" ]; then
+        args+=(-a "$redis_pass" --no-auth-warning)
+    fi
+
+    if incident_capture "$pack" cache/info.txt 20 "$redis_bin" "${args[@]}" INFO; then
+        incident_record_included "$pack" cache/info.txt
+    else
+        status=$?
+        incident_record_missing "$pack" redis "redis-cli INFO 失败（退出码 $status）"
+        return 0
+    fi
+    if incident_capture "$pack" cache/clients.txt 20 "$redis_bin" "${args[@]}" CLIENT LIST; then
+        incident_record_included "$pack" cache/clients.txt
+    fi
+    if incident_capture "$pack" cache/slowlog.txt 20 "$redis_bin" "${args[@]}" SLOWLOG GET 50; then
+        incident_record_included "$pack" cache/slowlog.txt
+    fi
+}
+
+capture_network() {
+    local pack="$1" ss_bin="$SS_BIN" status
+    if incident_have "$ss_bin"; then
+        if incident_capture "$pack" network/ss-summary.txt 20 "$ss_bin" -s; then
+            incident_record_included "$pack" network/ss-summary.txt
+        fi
+        if incident_capture "$pack" network/ss-listen.txt 20 "$ss_bin" -ltnp; then
+            incident_record_included "$pack" network/ss-listen.txt
+        fi
+        if incident_capture "$pack" network/ss-tcp.txt 20 "$ss_bin" -tan; then
+            incident_record_included "$pack" network/ss-tcp.txt
+        fi
+    else
+        incident_record_missing "$pack" ss "ss 不可用（$ss_bin）"
+    fi
+
+    if [ -r /proc/net/dev ]; then
+        cp /proc/net/dev "$pack/network/proc-net-dev.txt"
+        incident_record_included "$pack" network/proc-net-dev.txt
+    fi
+    if incident_have ip; then
+        if incident_capture "$pack" network/ip-link.txt 20 ip -s link; then
+            incident_record_included "$pack" network/ip-link.txt
+        fi
+    fi
+    if incident_have "$CONNTRACK_BIN"; then
+        if incident_capture "$pack" network/conntrack.txt 20 "$CONNTRACK_BIN" -L; then
+            incident_record_included "$pack" network/conntrack.txt
+        else
+            status=$?
+            incident_record_missing "$pack" conntrack "conntrack -L 失败（退出码 $status）"
+        fi
+    else
+        incident_record_missing "$pack" conntrack "conntrack 不可用（$CONNTRACK_BIN）"
+    fi
 }
 
 since_arg="${INCIDENT_SINCE:-}"
@@ -106,6 +451,13 @@ incident_manifest_set "$pack" collector_role "ops/manual-capture.sh"
 incident_manifest_set "$pack" collector_path "$collector_path"
 incident_manifest_set "$pack" collector_sha256 "$collector_sha256"
 incident_manifest_set "$pack" sensitive_warning "$INCIDENT_SENSITIVE_WARNING"
+
+capture_host "$pack"
+capture_containers "$pack"
+capture_app_logs "$pack"
+capture_db "$pack"
+capture_cache "$pack"
+capture_network "$pack"
 
 incident_finalize_pack "$pack"
 

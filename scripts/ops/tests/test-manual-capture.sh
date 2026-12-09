@@ -17,8 +17,13 @@ export REDIS_CLI_BIN="$tmp/no-redis-cli"
 export SS_BIN="$tmp/no-ss"
 export CONNTRACK_BIN="$tmp/no-conntrack"
 export ENV_FILE="$tmp/no-env"
+export APP_LOG_DIR="$tmp/no-app-logs"
+export SAR_DIR="$tmp/no-sar"
 
-bash "$OPS_DIR/manual-capture.sh" >"$tmp/stdout" 2>"$tmp/stderr"
+bash "$OPS_DIR/manual-capture.sh" \
+    --since "2026-12-09 10:00:00" \
+    --until "2026-12-09 11:00:00" \
+    >"$tmp/stdout" 2>"$tmp/stderr"
 
 mapfile -t packs < <(find "$INCIDENT_ROOT" -maxdepth 1 -mindepth 1 -type d -name '*-manual' | sort)
 [ "${#packs[@]}" -eq 1 ] || fail "expected exactly one manual pack, got ${#packs[@]}"
@@ -34,5 +39,21 @@ assert_file "$pack/MANIFEST.txt"
 assert_file "$pack/notes.md"
 assert_file "$pack/missing.txt"
 assert_symlink_to "$INCIDENT_ROOT/latest" "$(basename "$pack")"
+
+# 缺失的采集源必须在 missing.txt 与 MANIFEST 中写明原因。
+assert_contains "$pack/missing.txt" "journal:"
+assert_contains "$pack/missing.txt" "sar:"
+assert_contains "$pack/missing.txt" "mysql:"
+assert_contains "$pack/missing.txt" "docker:"
+assert_contains "$pack/MANIFEST.txt" "missing:"
+grep -Eq '^  - journal: .+' "$pack/MANIFEST.txt" || fail "MANIFEST journal missing reason"
+grep -Eq '^  - sar: .+' "$pack/MANIFEST.txt" || fail "MANIFEST sar missing reason"
+grep -Eq '^  - mysql: .+' "$pack/MANIFEST.txt" || fail "MANIFEST mysql missing reason"
+grep -Eq '^  - docker: .+' "$pack/MANIFEST.txt" || fail "MANIFEST docker missing reason"
+
+# notes.md 必须是可填写的复盘骨架，不是空文件。
+assert_contains "$pack/notes.md" "## 时间线"
+assert_contains "$pack/notes.md" "## 根因"
+assert_contains "$pack/notes.md" "## 验证"
 
 echo "PASS: manual capture creates the canonical pack and latest"
