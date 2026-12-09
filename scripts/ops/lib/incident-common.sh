@@ -69,12 +69,13 @@ incident_sha256() {
     fi
 }
 
-# 对多个采集器文件生成一个稳定的组合摘要（按传入顺序）。
+# 对多个采集器文件生成一个稳定的组合摘要（按传入顺序，只覆盖内容）。
 incident_sha256_combined() {
+    local file
     if incident_have sha256sum; then
-        sha256sum "$@" | sha256sum | awk '{print $1}'
+        { for file in "$@"; do cat "$file"; done; } | sha256sum | awk '{print $1}'
     elif incident_have shasum; then
-        shasum -a 256 "$@" | shasum -a 256 | awk '{print $1}'
+        { for file in "$@"; do cat "$file"; done; } | shasum -a 256 | awk '{print $1}'
     else
         printf 'unknown\n'
     fi
