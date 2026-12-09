@@ -40,7 +40,18 @@ done
 assert_file "$pack/MANIFEST.txt"
 assert_file "$pack/notes.md"
 assert_file "$pack/missing.txt"
+assert_mode "$pack/MANIFEST.txt" 600
+assert_mode "$pack/notes.md" 600
+assert_mode "$pack/missing.txt" 600
 assert_symlink_to "$INCIDENT_ROOT/latest" "$(basename "$pack")"
+
+# canonical 默认根目录与禁止路径由共享契约固定，脚本不得写 /root 或 /tmp。
+# shellcheck disable=SC1091
+. "$OPS_DIR/lib/incident-common.sh"
+assert_eq "$INCIDENT_DEFAULT_ROOT" "/var/log/hardware-mall/incidents"
+if grep -nE '/root/|/tmp/' "$OPS_DIR/manual-capture.sh" "$OPS_DIR/lib/incident-common.sh" >/dev/null; then
+    fail "manual capture must not hardcode /root or /tmp"
+fi
 
 # 缺失的采集源必须在 missing.txt 与 MANIFEST 中写明原因。
 assert_contains "$pack/missing.txt" "journal:"
@@ -73,5 +84,12 @@ assert_contains "$pack/MANIFEST.txt" "included:"
 assert_contains "$pack/MANIFEST.txt" "truncated:"
 sha="$(sed -n 's/^collector_sha256: //p' "$pack/MANIFEST.txt")"
 [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "collector_sha256 is not a sha256: $sha"
+
+# 第二次采集必须把 latest 改指新包，而不是保留旧包。
+INCIDENT_TS="20991231-235959" bash "$OPS_DIR/manual-capture.sh" \
+    --since "2026-12-09 10:00:00" --until "2026-12-09 11:00:00" \
+    >/dev/null 2>>"$tmp/stderr"
+assert_dir "$INCIDENT_ROOT/20991231-235959-manual"
+assert_symlink_to "$INCIDENT_ROOT/latest" "20991231-235959-manual"
 
 echo "PASS: manual capture creates the canonical pack and latest"
