@@ -27,7 +27,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib/incident-common.sh"
 
 OPS_DIR="${OPS_DIR:-/opt/hardware-mall/scripts/ops}"
-LOG_DIR="${LOG_DIR:-$INCIDENT_LOG_DIR}"
+LOG_DIR="${LOG_DIR:-$(dirname "$INCIDENT_PRUNE_LOG_FILE")}"
 LOGROTATE_CONF="${LOGROTATE_CONF:-/etc/logrotate.d/hardware-mall}"
 
 ID_BIN="${ID_BIN:-id}"
