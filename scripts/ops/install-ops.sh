@@ -174,7 +174,7 @@ verify_log_dir() {
 
 read_crontab() {
     local output rc=0
-    output="$("$CRONTAB_BIN" -l 2>&1)" || rc=$?
+    output="$(LC_ALL=C "$CRONTAB_BIN" -l 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ]; then
         printf '%s\n' "$output"
         return 0
