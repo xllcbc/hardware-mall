@@ -11,6 +11,7 @@ tmp="$(mktemp_dir)"
 trap 'rm -rf "$tmp"' EXIT
 
 auto_setup_environment
+export TRIGGER_INTERVAL_SECONDS=0
 
 # 1. 无触发：低水位下不得生成新包。
 auto_fresh_run
@@ -113,7 +114,19 @@ assert_eq "$(auto_pack_count)" "2"
 second="$(readlink -f "$INCIDENT_ROOT/latest")"
 assert_contains "$second/MANIFEST.txt" "trigger: auto:cpu"
 
-# 7. 单次取证受预算约束：挂起的 docker logs 不能拖住 cron。
+# 7. 上一轮未结束时跳过，避免 cron 重叠放大故障。
+if command -v flock >/dev/null 2>&1; then
+    auto_fresh_run
+    mkdir -p "$STATE_DIR"
+    ( flock -n 9 && sleep 2 ) 9>"$STATE_DIR/auto-capture.lock" &
+    lock_pid=$!
+    sleep 0.2
+    INCIDENT_CAPTURE_FORCE=1 auto_run
+    assert_eq "$(auto_pack_count)" "0"
+    wait "$lock_pid"
+fi
+
+# 8. 单次取证受预算约束：挂起的 docker logs 不能拖住 cron。
 auto_fresh_run
 make_stub "$tmp/bin/slow-docker" <<'STUB'
 #!/usr/bin/env bash
@@ -130,5 +143,7 @@ CAPTURE_BUDGET_SECONDS=2 DOCKER_BIN="$tmp/bin/slow-docker" \
 elapsed=$(( $(date +%s) - started ))
 [ "$elapsed" -le 10 ] || fail "auto capture exceeded budget: ${elapsed}s"
 assert_eq "$(auto_pack_count)" "1"
+pack="$(readlink -f "$INCIDENT_ROOT/latest")"
+assert_contains "$pack/missing.txt" "取证耗时预算"
 
 echo "PASS: auto capture honours FORCE, release windows, cooldown and stays read-only"

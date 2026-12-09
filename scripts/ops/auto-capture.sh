@@ -23,6 +23,8 @@
 #   PSI_IO_THRESHOLD / PSI_CPU_THRESHOLD / PSI_SUSTAIN_MIN
 #   DISK_READ_THRESHOLD_MB / DISK_READ_SUSTAIN_MIN
 #   COOLDOWN_MIN             每类触发后的冷却分钟数，默认 30
+#   TRIGGER_INTERVAL_SECONDS 相邻两次检查的预期间隔，默认 60 秒；
+#                            “持续 N 分钟”按 N × 该间隔计算，0 表示首次命中即触发
 #   INCIDENT_CAPTURE_FORCE=1 绕过阈值与冷却，用于演练和测试
 #   CAPTURE_BUDGET_SECONDS   单次运行（含状态采样与所有采集命令）的耗时上限，
 #                            默认 30 秒；上一轮未结束时本轮直接跳过
@@ -79,6 +81,7 @@ DISK_READ_THRESHOLD_MB="${DISK_READ_THRESHOLD_MB:-20}"
 DISK_READ_SUSTAIN_MIN="${DISK_READ_SUSTAIN_MIN:-5}"
 COOLDOWN_MIN="${COOLDOWN_MIN:-30}"
 CAPTURE_BUDGET_SECONDS="${CAPTURE_BUDGET_SECONDS:-30}"
+TRIGGER_INTERVAL_SECONDS="${TRIGGER_INTERVAL_SECONDS:-60}"
 THREADDUMP_WAIT_SECONDS="${THREADDUMP_WAIT_SECONDS:-3}"
 INCIDENT_CAPTURE_FORCE="${INCIDENT_CAPTURE_FORCE:-0}"
 
@@ -92,7 +95,8 @@ usage() {
 HEALTH_FAIL_THRESHOLD, CPU_THRESHOLD, CPU_SUSTAIN_MIN, LOAD_MULTIPLIER,
 LOAD_SUSTAIN_MIN, PSI_IO_THRESHOLD, PSI_CPU_THRESHOLD, PSI_SUSTAIN_MIN,
 DISK_READ_THRESHOLD_MB, DISK_READ_SUSTAIN_MIN, COOLDOWN_MIN,
-CAPTURE_BUDGET_SECONDS, THREADDUMP_WAIT_SECONDS, INCIDENT_CAPTURE_FORCE。
+TRIGGER_INTERVAL_SECONDS, CAPTURE_BUDGET_SECONDS, THREADDUMP_WAIT_SECONDS,
+INCIDENT_CAPTURE_FORCE。
 只读采集：不重启、不停止、不删除任何容器或主机服务。
 EOF
 }
@@ -123,6 +127,7 @@ DISK_READ_THRESHOLD_MB="$(int_or_default "$DISK_READ_THRESHOLD_MB" 20)"
 DISK_READ_SUSTAIN_MIN="$(int_or_default "$DISK_READ_SUSTAIN_MIN" 5)"
 COOLDOWN_MIN="$(int_or_default "$COOLDOWN_MIN" 30)"
 CAPTURE_BUDGET_SECONDS="$(int_or_default "$CAPTURE_BUDGET_SECONDS" 30)"
+TRIGGER_INTERVAL_SECONDS="$(int_or_default "$TRIGGER_INTERVAL_SECONDS" 60)"
 THREADDUMP_WAIT_SECONDS="$(int_or_default "$THREADDUMP_WAIT_SECONDS" 3)"
 
 if ! printf '%s' "$LOAD_MULTIPLIER" | grep -Eq '^[0-9]+([.][0-9]+)?$' \
@@ -147,7 +152,7 @@ run_budget_remaining() {
     printf '%s\n' "$remaining"
 }
 
-# 五类触发的持续时长与 MANIFEST 时间窗集中在一张表里，新增信号只改一处。
+# 五类触发的持续时长与 MANIFEST 时间窗集中在一张表里，新增信号只需改表和采样器。
 declare -A TRIGGER_REQUIRED=(
     [health]="$HEALTH_FAIL_THRESHOLD"
     [cpu]="$CPU_SUSTAIN_MIN"
@@ -156,15 +161,15 @@ declare -A TRIGGER_REQUIRED=(
     [disk]="$DISK_READ_SUSTAIN_MIN"
 )
 declare -A TRIGGER_WINDOW=(
-    [health]=$(( HEALTH_FAIL_THRESHOLD * 60 ))
-    [cpu]=$(( CPU_SUSTAIN_MIN * 60 ))
-    [load]=$(( LOAD_SUSTAIN_MIN * 60 ))
-    [psi]=$(( PSI_SUSTAIN_MIN * 60 ))
-    [disk]=$(( DISK_READ_SUSTAIN_MIN * 60 ))
+    [health]=$(( HEALTH_FAIL_THRESHOLD * TRIGGER_INTERVAL_SECONDS ))
+    [cpu]=$(( CPU_SUSTAIN_MIN * TRIGGER_INTERVAL_SECONDS ))
+    [load]=$(( LOAD_SUSTAIN_MIN * TRIGGER_INTERVAL_SECONDS ))
+    [psi]=$(( PSI_SUSTAIN_MIN * TRIGGER_INTERVAL_SECONDS ))
+    [disk]=$(( DISK_READ_SUSTAIN_MIN * TRIGGER_INTERVAL_SECONDS ))
 )
-[ "${TRIGGER_WINDOW[health]}" -ge 60 ] || TRIGGER_WINDOW[health]=60
 for trigger in "${TRIGGERS[@]}"; do
     [ "${TRIGGER_REQUIRED[$trigger]}" -ge 1 ] || TRIGGER_REQUIRED[$trigger]=1
+    [ "${TRIGGER_WINDOW[$trigger]}" -ge 60 ] || TRIGGER_WINDOW[$trigger]=60
 done
 
 state_get() {
@@ -270,14 +275,16 @@ disk_sectors_read() {
         }
         {
             name = $3
-            if (n > 0 && !(name in whole)) next
-            all += $6
-            if (name !~ /^(dm-|md|loop|ram|zram|nbd)/) {
-                has_physical = 1
-                physical += $6
+            if (n > 0) {
+                if (!(name in whole)) next
+            } else if (name !~ /^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/) {
+                # /sys/block 不可读时只认常见物理整盘名，避免把分区和 dm 重复计入。
+                next
             }
+            if (name ~ /^(dm-|md|loop|ram|zram|nbd)/) next
+            visible += $6
         }
-        END { printf "%.0f\n", has_physical ? physical : all }
+        END { printf "%.0f\n", visible + 0 }
     ' "$DISKSTATS_FILE" 2>/dev/null || true
 }
 
@@ -319,17 +326,25 @@ if [ "$inspect_limit" -le 0 ]; then
     exit 0
 fi
 if incident_have timeout; then
+    inspect_rc=0
     container_running="$(timeout "$inspect_limit" "$DOCKER_BIN" inspect \
-        -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)"
+        -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" || inspect_rc=$?
 else
+    inspect_rc=0
     container_running="$("$DOCKER_BIN" inspect -f '{{.State.Running}}' \
-        "$CONTAINER" 2>/dev/null || true)"
+        "$CONTAINER" 2>/dev/null)" || inspect_rc=$?
 fi
 case "$container_running" in
     *true*) ;;
     *)
         # 发布窗口、已停止或 docker 守护进程不可达：不计失败、不写状态、不生成包。
-        incident_log "容器 $CONTAINER 未运行或状态不可读，跳过本次自动取证"
+        if [ "$inspect_rc" -eq 124 ]; then
+            incident_log "docker inspect 超时，无法确认容器 $CONTAINER 状态，跳过本次自动取证"
+        elif [ "$inspect_rc" -ne 0 ]; then
+            incident_log "docker inspect 失败（退出码 $inspect_rc），跳过本次自动取证"
+        else
+            incident_log "容器 $CONTAINER 未运行，跳过本次自动取证"
+        fi
         exit 0
         ;;
 esac
@@ -363,17 +378,20 @@ else
         required="${TRIGGER_REQUIRED[$trigger]}"
         count="$(state_get "$trigger.count" 0)"
         count="$(int_or_default "$count" 0)"
+        ready=0
         if "sample_$trigger" "$now_epoch"; then
             if [ "$trigger" = "health" ]; then
-                # health 用“连续失败次数”，其余用墙钟持续时间，避免 cron 延迟时把
-                # 3 分钟的持续条件误当成 3 次采样。
+                # health 用“连续失败次数”。
                 count=$((count + 1))
+                [ "$count" -ge "$required" ] && ready=1
             else
+                # 其余用墙钟持续时间：首次命中只记起点，满 required × 采样间隔才触发。
                 since="$(state_get "$trigger.since")"
                 since="$(int_or_default "$since" 0)"
                 [ "$since" -gt 0 ] || since="$now_epoch"
                 state_put "$trigger.since" "$since"
-                count=$(( (now_epoch - since) / 60 + 1 ))
+                count=$((now_epoch - since))
+                [ "$count" -ge $((required * TRIGGER_INTERVAL_SECONDS)) ] && ready=1
             fi
         else
             count=0
@@ -381,7 +399,7 @@ else
         fi
         state_put "$trigger.count" "$count"
 
-        [ "$count" -ge "$required" ] || continue
+        [ "$ready" -eq 1 ] || continue
 
         last="$(state_get "$trigger.last" 0)"
         last="$(int_or_default "$last" 0)"
@@ -574,11 +592,12 @@ capture_threaddump() {
 
     if capture_within_budget "$pack_dir" app/threaddump.log 10 \
         "$DOCKER_BIN" logs --since "$sigquit_at" --tail 20000 "$CONTAINER"; then
-        if [ -s "$pack_dir/app/threaddump.log" ]; then
+        if grep -Eq 'Full thread dump|THREAD DUMP|java\.lang\.Thread\.State' \
+            "$pack_dir/app/threaddump.log" 2>/dev/null; then
             incident_record_included "$pack_dir" app/threaddump.log
         else
             incident_record_missing "$pack_dir" threaddump \
-                "SIGQUIT 后线程栈为空（JVM 未在 ${THREADDUMP_WAIT_SECONDS}s 内写出）"
+                "SIGQUIT 后未检测到线程栈内容（等待 ${THREADDUMP_WAIT_SECONDS}s）"
         fi
     else
         status=$?

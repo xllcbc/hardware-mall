@@ -8,6 +8,19 @@
 # capture_fn 的参数顺序与 incident_capture 相同；自动取证传入带 30 秒预算的
 # 包装函数，人工取证直接传 incident_capture，避免两套采集逻辑各自漂移。
 
+incident_capture_processlist() {
+    local pack="$1" capture_fn="$2" mysql_bin="$3" db_pass="$4" status
+    shift 4
+    if MYSQL_PWD="$db_pass" "$capture_fn" "$pack" db/processlist.txt 20 \
+        "$mysql_bin" "$@" -e "SHOW FULL PROCESSLIST;"; then
+        incident_record_included "$pack" db/processlist.txt
+    else
+        status=$?
+        incident_record_capture_failure "$pack" mysql-processlist \
+            "SHOW FULL PROCESSLIST 失败" "$status"
+    fi
+}
+
 # 从 .env 解析 MySQL 连接信息；密码不进入命令行参数。
 incident_capture_db() {
     local pack="$1" capture_fn="$2" profile="${3:-full}"
@@ -34,14 +47,8 @@ incident_capture_db() {
     args=(--protocol=TCP -h "$db_host" -P "$db_port" -u "$db_user" "$db_name")
 
     if [ "$profile" = "processlist" ]; then
-        if MYSQL_PWD="$db_pass" "$capture_fn" "$pack" db/processlist.txt 20 \
-            "$mysql_bin" "${args[@]}" -e "SHOW FULL PROCESSLIST;"; then
-            incident_record_included "$pack" db/processlist.txt
-        else
-            status=$?
-            incident_record_capture_failure "$pack" mysql-processlist \
-                "SHOW FULL PROCESSLIST 失败" "$status"
-        fi
+        incident_capture_processlist "$pack" "$capture_fn" "$mysql_bin" \
+            "$db_pass" "${args[@]}"
         return 0
     fi
 
@@ -55,14 +62,8 @@ incident_capture_db() {
         return 0
     fi
 
-    if MYSQL_PWD="$db_pass" "$capture_fn" "$pack" db/processlist.txt 20 \
-        "$mysql_bin" "${args[@]}" -e "SHOW FULL PROCESSLIST;"; then
-        incident_record_included "$pack" db/processlist.txt
-    else
-        status=$?
-        incident_record_capture_failure "$pack" mysql-processlist \
-            "SHOW FULL PROCESSLIST 失败" "$status"
-    fi
+    incident_capture_processlist "$pack" "$capture_fn" "$mysql_bin" \
+        "$db_pass" "${args[@]}"
     if MYSQL_PWD="$db_pass" "$capture_fn" "$pack" db/innodb-status.txt 20 \
         "$mysql_bin" "${args[@]}" -e "SHOW ENGINE INNODB STATUS\\G"; then
         incident_record_included "$pack" db/innodb-status.txt
@@ -169,11 +170,16 @@ incident_capture_network() {
         incident_record_missing "$pack" ss "ss 不可用（$ss_bin）"
     fi
 
-    if [ -r "$net_dev" ] \
-        && cp "$net_dev" "$pack/network/proc-net-dev.txt" 2>/dev/null; then
-        incident_record_included "$pack" network/proc-net-dev.txt
+    if [ -r "$net_dev" ]; then
+        if "$capture_fn" "$pack" network/proc-net-dev.txt 5 cat "$net_dev"; then
+            incident_record_included "$pack" network/proc-net-dev.txt
+        else
+            status=$?
+            incident_record_capture_failure "$pack" proc-net-dev \
+                "$net_dev 读取失败" "$status"
+        fi
     else
-        incident_record_missing "$pack" proc-net-dev "$net_dev 不可读或复制失败"
+        incident_record_missing "$pack" proc-net-dev "$net_dev 不可读"
     fi
     if incident_have "$ip_bin"; then
         if "$capture_fn" "$pack" network/ip-link.txt 20 "$ip_bin" -s link; then
@@ -233,23 +239,26 @@ incident_capture_app_metadata() {
         return 0
     fi
 
-    printf 'file\tsize\tmtime\tcopied\n' > "$pack/app/log-files.txt"
     local fs_limit="${INCIDENT_FS_TIMEOUT:-0}"
-    if [ "$fs_limit" -gt 0 ] && incident_have timeout; then
-        { timeout "$fs_limit" find "$source" -maxdepth 1 -type f \
-            \( -name 'application.log' -o -name 'application.*' \) \
-            -printf '%f\t%s\t%T@\n' 2>/dev/null || true; } \
-            | sort -t $'\t' -k3,3nr \
-            | awk -F '\t' '{ printf "%s\t%s\t%s\tno (auto 包只记录元数据)\n", $1, $2, $3 }' \
-            >> "$pack/app/log-files.txt"
-    else
-        { find "$source" -maxdepth 1 -type f \
-            \( -name 'application.log' -o -name 'application.*' \) \
-            -printf '%f\t%s\t%T@\n' 2>/dev/null || true; } \
-            | sort -t $'\t' -k3,3nr \
-            | awk -F '\t' '{ printf "%s\t%s\t%s\tno (auto 包只记录元数据)\n", $1, $2, $3 }' \
-            >> "$pack/app/log-files.txt"
+    printf 'file\tsize\tmtime\tcopied\n' > "$pack/app/log-files.txt"
+    if [ "$fs_limit" -le 0 ]; then
+        incident_record_missing "$pack" app-logs \
+            "取证耗时预算已耗尽，未列出应用日志元数据（$source）"
+        return 0
     fi
+    {
+        if incident_have timeout; then
+            timeout "$fs_limit" find "$source" -maxdepth 1 -type f \
+                \( -name 'application.log' -o -name 'application.*' \) \
+                -printf '%f\t%s\t%T@\n' 2>/dev/null || true
+        else
+            find "$source" -maxdepth 1 -type f \
+                \( -name 'application.log' -o -name 'application.*' \) \
+                -printf '%f\t%s\t%T@\n' 2>/dev/null || true
+        fi
+    } | sort -t $'\t' -k3,3nr \
+        | awk -F '\t' '{ printf "%s\t%s\t%s\tno (auto 包只记录元数据)\n", $1, $2, $3 }' \
+        >> "$pack/app/log-files.txt"
     incident_record_included "$pack" app/log-files.txt
     if [ "$(wc -l < "$pack/app/log-files.txt")" -le 1 ]; then
         incident_record_missing "$pack" app-logs \

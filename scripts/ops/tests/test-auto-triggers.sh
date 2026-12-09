@@ -11,6 +11,7 @@ tmp="$(mktemp_dir)"
 trap 'rm -rf "$tmp"' EXIT
 
 auto_setup_environment
+export TRIGGER_INTERVAL_SECONDS=0
 
 # 阈值与持续时间全部用环境变量压到一次采样即可触发，避免测试等待分钟级窗口。
 export HEALTH_FAIL_THRESHOLD=1
@@ -90,5 +91,29 @@ printf '   8       0 sda 100 0 9192 0 0 0 0 0 0 0 0\n' > "$DISKSTATS_FILE"
 auto_run
 assert_eq "$(auto_pack_count)" "1"
 assert_latest_trigger "auto:disk"
+
+# 墙钟持续：首次命中只记起点，未满 required × TRIGGER_INTERVAL_SECONDS 不触发。
+export TRIGGER_INTERVAL_SECONDS=1
+export CPU_SUSTAIN_MIN=1
+auto_fresh_run
+baseline
+printf 'cpu  1100 200 200 400 60 20 20 0 0 0\n' > "$PROC_STAT_FILE"
+auto_run
+assert_eq "$(auto_pack_count)" "0"
+sleep 2
+printf 'cpu  1600 200 200 400 60 20 20 0 0 0\n' > "$PROC_STAT_FILE"
+auto_run
+assert_eq "$(auto_pack_count)" "1"
+assert_latest_trigger "auto:cpu"
+
+# /sys/block 不可读时只统计物理整盘：分区与 dm 的同步增长不能把速率放大到阈值。
+export SYS_BLOCK_DIR="$tmp/no-sys-block"
+export DISK_READ_THRESHOLD_MB=16
+auto_fresh_run
+printf '   8       0 sda 100 0 1000 0 0 0 0 0 0 0 0\n   8       1 sda1 100 0 1000 0 0 0 0 0 0 0 0\n 253       0 dm-0 100 0 1000 0 0 0 0 0 0 0 0\n' > "$DISKSTATS_FILE"
+auto_run
+printf '   8       0 sda 100 0 25576 0 0 0 0 0 0 0 0\n   8       1 sda1 100 0 25576 0 0 0 0 0 0 0 0\n 253       0 dm-0 100 0 25576 0 0 0 0 0 0 0 0\n' > "$DISKSTATS_FILE"
+auto_run
+assert_eq "$(auto_pack_count)" "0"
 
 echo "PASS: all five triggers fire independently and thresholds are env-overridable"
