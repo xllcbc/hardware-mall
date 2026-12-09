@@ -12,13 +12,14 @@
 # MANIFEST 字段顺序由 INCIDENT_MANIFEST_KEYS 固定，包含项 / 缺失项 / 截断项
 # 以独立段落输出，缺失项必须带原因。
 
-INCIDENT_DEFAULT_ROOT="/var/log/hardware-mall/incidents"
+INCIDENT_LOG_DIR="/var/log/hardware-mall"
+INCIDENT_DEFAULT_ROOT="$INCIDENT_LOG_DIR/incidents"
 # 单包应用日志导出上限：200MB。所有调用方必须复用该常量，避免默认值与兜底值漂移。
 INCIDENT_APP_LOG_MAX_BYTES=209715200
 # 证据包保留与清理的默认值：30 天或 1GB，先到者为准（剪枝脚本与测试共用）。
 INCIDENT_PRUNE_RETENTION_DAYS=30
 INCIDENT_PRUNE_MAX_BYTES=1073741824
-INCIDENT_PRUNE_LOG_FILE="/var/log/hardware-mall/prune.log"
+INCIDENT_PRUNE_LOG_FILE="$INCIDENT_LOG_DIR/prune.log"
 # 采集预算耗尽时 use 的特殊退出码，避免调用方把“预算耗尽”误报成命令失败。
 INCIDENT_CAPTURE_BUDGET_EXHAUSTED=97
 INCIDENT_SUBDIRS=(host containers app db cache network)
