@@ -19,6 +19,8 @@ export CONNTRACK_BIN="$tmp/no-conntrack"
 export ENV_FILE="$tmp/no-env"
 export APP_LOG_DIR="$tmp/no-app-logs"
 export SAR_DIR="$tmp/no-sar"
+export RELEASE_TAG="test-release-sha"
+export IMAGE_TAGS="hw-backend:test,hw-admin:test"
 
 bash "$OPS_DIR/manual-capture.sh" \
     --since "2026-12-09 10:00:00" \
@@ -55,5 +57,21 @@ grep -Eq '^  - docker: .+' "$pack/MANIFEST.txt" || fail "MANIFEST docker missing
 assert_contains "$pack/notes.md" "## 时间线"
 assert_contains "$pack/notes.md" "## 根因"
 assert_contains "$pack/notes.md" "## 验证"
+
+# MANIFEST 必填字段与取值。
+for key in incident_id trigger detected_at collected_at window_start window_end \
+    window hostname kernel release_tag image_tags collector_role collector_path \
+    collector_sha256 sensitive_warning; do
+    grep -Eq "^${key}: .+" "$pack/MANIFEST.txt" || fail "MANIFEST missing key: $key"
+done
+assert_contains "$pack/MANIFEST.txt" "incident_id: $(basename "$pack")"
+assert_contains "$pack/MANIFEST.txt" "trigger: manual"
+assert_contains "$pack/MANIFEST.txt" "release_tag: test-release-sha"
+assert_contains "$pack/MANIFEST.txt" "image_tags: hw-backend:test,hw-admin:test"
+assert_contains "$pack/MANIFEST.txt" "sensitive_warning:"
+assert_contains "$pack/MANIFEST.txt" "included:"
+assert_contains "$pack/MANIFEST.txt" "truncated:"
+sha="$(sed -n 's/^collector_sha256: //p' "$pack/MANIFEST.txt")"
+[[ "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "collector_sha256 is not a sha256: $sha"
 
 echo "PASS: manual capture creates the canonical pack and latest"
