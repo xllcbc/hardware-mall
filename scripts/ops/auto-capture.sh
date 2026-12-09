@@ -24,7 +24,8 @@
 #   DISK_READ_THRESHOLD_MB / DISK_READ_SUSTAIN_MIN
 #   COOLDOWN_MIN             每类触发后的冷却分钟数，默认 30
 #   INCIDENT_CAPTURE_FORCE=1 绕过阈值与冷却，用于演练和测试
-#   CAPTURE_BUDGET_SECONDS   单次取证目标耗时，默认 30 秒
+#   CAPTURE_BUDGET_SECONDS   单次运行（含状态采样与所有采集命令）的耗时上限，
+#                            默认 30 秒；上一轮未结束时本轮直接跳过
 #   THREADDUMP_WAIT_SECONDS  SIGQUIT 后等待线程栈写入日志的秒数，默认 3
 #   *_BIN / *_FILE           外部命令与指标文件覆盖，供测试使用
 #
@@ -35,6 +36,8 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib/incident-common.sh
 . "$SCRIPT_DIR/lib/incident-common.sh"
+# shellcheck source=lib/incident-sources.sh
+. "$SCRIPT_DIR/lib/incident-sources.sh"
 
 ROLE="auto"
 TRIGGERS=(health cpu load psi disk)
@@ -43,7 +46,7 @@ CONTAINER="${CONTAINER:-hw-backend}"
 STATE_DIR="${STATE_DIR:-/var/lib/hardware-mall/watchdog}"
 ENV_FILE="${ENV_FILE:-/opt/hardware-mall/.env}"
 APP_LOG_DIR="${APP_LOG_DIR:-}"
-APP_LOG_CONTAINER="${APP_LOG_CONTAINER:-hw-backend}"
+APP_LOG_CONTAINER="${APP_LOG_CONTAINER:-$CONTAINER}"
 APP_LOG_CONTAINER_DIR="${APP_LOG_CONTAINER_DIR:-/var/log/hardware-mall}"
 
 DOCKER_BIN="${DOCKER_BIN:-docker}"
@@ -51,6 +54,7 @@ CURL_BIN="${CURL_BIN:-curl}"
 MYSQL_BIN="${MYSQL_BIN:-mysql}"
 REDIS_CLI_BIN="${REDIS_CLI_BIN:-redis-cli}"
 SS_BIN="${SS_BIN:-ss}"
+IP_BIN="${IP_BIN:-ip}"
 CONNTRACK_BIN="${CONNTRACK_BIN:-conntrack}"
 
 LOADAVG_FILE="${LOADAVG_FILE:-/proc/loadavg}"
@@ -100,26 +104,26 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-# 只在数字合法时采用覆盖值，避免 cron 里一个错别字把阈值变成 0。
-uint_or() {
+# 只接受非负整数；非法值回退默认值（0 是合法覆盖）。
+int_or_default() {
     case "${1-}" in
         ''|*[!0-9]*) printf '%s\n' "$2" ;;
         *) printf '%s\n' "$1" ;;
     esac
 }
 
-HEALTH_FAIL_THRESHOLD="$(uint_or "$HEALTH_FAIL_THRESHOLD" 2)"
-CPU_THRESHOLD="$(uint_or "$CPU_THRESHOLD" 50)"
-CPU_SUSTAIN_MIN="$(uint_or "$CPU_SUSTAIN_MIN" 3)"
-LOAD_SUSTAIN_MIN="$(uint_or "$LOAD_SUSTAIN_MIN" 3)"
-PSI_IO_THRESHOLD="$(uint_or "$PSI_IO_THRESHOLD" 20)"
-PSI_CPU_THRESHOLD="$(uint_or "$PSI_CPU_THRESHOLD" 20)"
-PSI_SUSTAIN_MIN="$(uint_or "$PSI_SUSTAIN_MIN" 2)"
-DISK_READ_THRESHOLD_MB="$(uint_or "$DISK_READ_THRESHOLD_MB" 20)"
-DISK_READ_SUSTAIN_MIN="$(uint_or "$DISK_READ_SUSTAIN_MIN" 5)"
-COOLDOWN_MIN="$(uint_or "$COOLDOWN_MIN" 30)"
-CAPTURE_BUDGET_SECONDS="$(uint_or "$CAPTURE_BUDGET_SECONDS" 30)"
-THREADDUMP_WAIT_SECONDS="$(uint_or "$THREADDUMP_WAIT_SECONDS" 3)"
+HEALTH_FAIL_THRESHOLD="$(int_or_default "$HEALTH_FAIL_THRESHOLD" 2)"
+CPU_THRESHOLD="$(int_or_default "$CPU_THRESHOLD" 50)"
+CPU_SUSTAIN_MIN="$(int_or_default "$CPU_SUSTAIN_MIN" 3)"
+LOAD_SUSTAIN_MIN="$(int_or_default "$LOAD_SUSTAIN_MIN" 3)"
+PSI_IO_THRESHOLD="$(int_or_default "$PSI_IO_THRESHOLD" 20)"
+PSI_CPU_THRESHOLD="$(int_or_default "$PSI_CPU_THRESHOLD" 20)"
+PSI_SUSTAIN_MIN="$(int_or_default "$PSI_SUSTAIN_MIN" 2)"
+DISK_READ_THRESHOLD_MB="$(int_or_default "$DISK_READ_THRESHOLD_MB" 20)"
+DISK_READ_SUSTAIN_MIN="$(int_or_default "$DISK_READ_SUSTAIN_MIN" 5)"
+COOLDOWN_MIN="$(int_or_default "$COOLDOWN_MIN" 30)"
+CAPTURE_BUDGET_SECONDS="$(int_or_default "$CAPTURE_BUDGET_SECONDS" 30)"
+THREADDUMP_WAIT_SECONDS="$(int_or_default "$THREADDUMP_WAIT_SECONDS" 3)"
 
 if ! printf '%s' "$LOAD_MULTIPLIER" | grep -Eq '^[0-9]+([.][0-9]+)?$' \
     || ! awk -v m="$LOAD_MULTIPLIER" 'BEGIN{exit !(m + 0 > 0)}'; then
@@ -128,12 +132,40 @@ fi
 
 if [ -z "${CPU_CORES:-}" ]; then
     CPU_CORES="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
-    CPU_CORES="$(uint_or "$CPU_CORES" 1)"
+    CPU_CORES="$(int_or_default "$CPU_CORES" 1)"
     [ "$CPU_CORES" -ge 1 ] || CPU_CORES=1
 else
-    CPU_CORES="$(uint_or "$CPU_CORES" 1)"
+    CPU_CORES="$(int_or_default "$CPU_CORES" 1)"
     [ "$CPU_CORES" -ge 1 ] || CPU_CORES=1
 fi
+
+[ "$CAPTURE_BUDGET_SECONDS" -ge 1 ] || CAPTURE_BUDGET_SECONDS=30
+run_deadline=$(( $(date +%s) + CAPTURE_BUDGET_SECONDS ))
+run_budget_remaining() {
+    local remaining=$((run_deadline - $(date +%s)))
+    [ "$remaining" -ge 0 ] || remaining=0
+    printf '%s\n' "$remaining"
+}
+
+# 五类触发的持续时长与 MANIFEST 时间窗集中在一张表里，新增信号只改一处。
+declare -A TRIGGER_REQUIRED=(
+    [health]="$HEALTH_FAIL_THRESHOLD"
+    [cpu]="$CPU_SUSTAIN_MIN"
+    [load]="$LOAD_SUSTAIN_MIN"
+    [psi]="$PSI_SUSTAIN_MIN"
+    [disk]="$DISK_READ_SUSTAIN_MIN"
+)
+declare -A TRIGGER_WINDOW=(
+    [health]=$(( HEALTH_FAIL_THRESHOLD * 60 ))
+    [cpu]=$(( CPU_SUSTAIN_MIN * 60 ))
+    [load]=$(( LOAD_SUSTAIN_MIN * 60 ))
+    [psi]=$(( PSI_SUSTAIN_MIN * 60 ))
+    [disk]=$(( DISK_READ_SUSTAIN_MIN * 60 ))
+)
+[ "${TRIGGER_WINDOW[health]}" -ge 60 ] || TRIGGER_WINDOW[health]=60
+for trigger in "${TRIGGERS[@]}"; do
+    [ "${TRIGGER_REQUIRED[$trigger]}" -ge 1 ] || TRIGGER_REQUIRED[$trigger]=1
+done
 
 state_get() {
     local name="$1" fallback="${2-}"
@@ -148,8 +180,12 @@ state_put() {
 # ---- 五类指标采样：命中返回 0，未命中返回 1 ---------------------------------
 
 sample_health() {
+    local limit="$HEALTH_TIMEOUT" remaining
     incident_have "$CURL_BIN" || return 1
-    if "$CURL_BIN" -fsS -m "$HEALTH_TIMEOUT" -o /dev/null "$HEALTH_URL" \
+    remaining="$(run_budget_remaining)"
+    [ "$remaining" -gt 0 ] || return 1
+    [ "$limit" -le "$remaining" ] || limit="$remaining"
+    if "$CURL_BIN" -fsS -m "$limit" -o /dev/null "$HEALTH_URL" \
         >/dev/null 2>&1; then
         return 1
     fi
@@ -220,7 +256,8 @@ sample_psi() {
     return 1
 }
 
-# 汇总整盘读取扇区；/sys/block 存在时忽略分区行，避免重复计数。
+# 汇总整盘读取扇区。只统计 /sys/block 里的整盘，并排除 dm/md/loop 等
+# 叠加设备，避免物理盘与 device-mapper 对同一份 I/O 重复计数。
 disk_sectors_read() {
     local devices=""
     if [ -d "$SYS_BLOCK_DIR" ]; then
@@ -232,9 +269,15 @@ disk_sectors_read() {
             for (i = 1; i <= n; i++) if (a[i] != "") whole[a[i]] = 1
         }
         {
-            if (n == 0 || ($3 in whole)) sectors += $6
+            name = $3
+            if (n > 0 && !(name in whole)) next
+            all += $6
+            if (name !~ /^(dm-|md|loop|ram|zram|nbd)/) {
+                has_physical = 1
+                physical += $6
+            }
         }
-        END { printf "%.0f\n", sectors + 0 }
+        END { printf "%.0f\n", has_physical ? physical : all }
     ' "$DISKSTATS_FILE" 2>/dev/null || true
 }
 
@@ -263,26 +306,6 @@ sample_disk() {
         'BEGIN{exit !(v + 0 > t + 0)}'
 }
 
-required_count() {
-    case "$1" in
-        health) printf '%s\n' "$HEALTH_FAIL_THRESHOLD" ;;
-        cpu) printf '%s\n' "$CPU_SUSTAIN_MIN" ;;
-        load) printf '%s\n' "$LOAD_SUSTAIN_MIN" ;;
-        psi) printf '%s\n' "$PSI_SUSTAIN_MIN" ;;
-        disk) printf '%s\n' "$DISK_READ_SUSTAIN_MIN" ;;
-    esac
-}
-
-window_seconds_for() {
-    case "$1" in
-        health) printf '%s\n' 60 ;;
-        cpu) printf '%s\n' "$((CPU_SUSTAIN_MIN * 60))" ;;
-        load) printf '%s\n' "$((LOAD_SUSTAIN_MIN * 60))" ;;
-        psi) printf '%s\n' "$((PSI_SUSTAIN_MIN * 60))" ;;
-        disk) printf '%s\n' "$((DISK_READ_SUSTAIN_MIN * 60))" ;;
-    esac
-}
-
 # ---- 容器守卫 ---------------------------------------------------------------
 
 if ! incident_have "$DOCKER_BIN"; then
@@ -290,11 +313,23 @@ if ! incident_have "$DOCKER_BIN"; then
     exit 0
 fi
 
-container_running="$("$DOCKER_BIN" inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)"
+inspect_limit="$(run_budget_remaining)"
+if [ "$inspect_limit" -le 0 ]; then
+    incident_log "取证预算已耗尽，无法确认容器状态，跳过本次检查"
+    exit 0
+fi
+if incident_have timeout; then
+    container_running="$(timeout "$inspect_limit" "$DOCKER_BIN" inspect \
+        -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)"
+else
+    container_running="$("$DOCKER_BIN" inspect -f '{{.State.Running}}' \
+        "$CONTAINER" 2>/dev/null || true)"
+fi
 case "$container_running" in
     *true*) ;;
     *)
-        # 发布窗口或已停止：不计失败、不写状态、不生成包。
+        # 发布窗口、已停止或 docker 守护进程不可达：不计失败、不写状态、不生成包。
+        incident_log "容器 $CONTAINER 未运行或状态不可读，跳过本次自动取证"
         exit 0
         ;;
 esac
@@ -302,34 +337,61 @@ esac
 (umask 077 && mkdir -p "$STATE_DIR") || incident_die "cannot create state dir: $STATE_DIR"
 chmod 0700 "$STATE_DIR"
 
+# 单次取证不允许重叠；上一轮还没跑完时直接跳过，避免整机卡死时 cron 每分钟叠加进程。
+if incident_have flock; then
+    exec 9>"$STATE_DIR/auto-capture.lock"
+    if ! flock -n 9; then
+        incident_log "上一轮自动取证尚未结束，跳过本次检查"
+        exit 0
+    fi
+fi
+
 now_epoch="$(date +%s)"
 fired=()
 fired_window=60
+
+reset_trigger_state() {
+    local trigger="$1"
+    state_put "$trigger.count" 0
+    [ "$trigger" = "health" ] || rm -f "$STATE_DIR/$trigger.since"
+}
 
 if [ "$INCIDENT_CAPTURE_FORCE" = "1" ]; then
     fired=(force)
 else
     for trigger in "${TRIGGERS[@]}"; do
+        required="${TRIGGER_REQUIRED[$trigger]}"
         count="$(state_get "$trigger.count" 0)"
-        count="$(uint_or "$count" 0)"
+        count="$(int_or_default "$count" 0)"
         if "sample_$trigger" "$now_epoch"; then
-            count=$((count + 1))
+            if [ "$trigger" = "health" ]; then
+                # health 用“连续失败次数”，其余用墙钟持续时间，避免 cron 延迟时把
+                # 3 分钟的持续条件误当成 3 次采样。
+                count=$((count + 1))
+            else
+                since="$(state_get "$trigger.since")"
+                since="$(int_or_default "$since" 0)"
+                [ "$since" -gt 0 ] || since="$now_epoch"
+                state_put "$trigger.since" "$since"
+                count=$(( (now_epoch - since) / 60 + 1 ))
+            fi
         else
             count=0
+            [ "$trigger" = "health" ] || rm -f "$STATE_DIR/$trigger.since"
         fi
         state_put "$trigger.count" "$count"
 
-        [ "$count" -ge "$(required_count "$trigger")" ] || continue
+        [ "$count" -ge "$required" ] || continue
 
         last="$(state_get "$trigger.last" 0)"
-        last="$(uint_or "$last" 0)"
+        last="$(int_or_default "$last" 0)"
         if [ $((now_epoch - last)) -lt $((COOLDOWN_MIN * 60)) ]; then
-            # 冷却期内不重复取证；计数归零，冷却结束后需要重新累计。
-            state_put "$trigger.count" 0
+            # 冷却期内不重复取证；状态归零，冷却结束后需要重新累计。
+            reset_trigger_state "$trigger"
             continue
         fi
         fired+=("$trigger")
-        seconds="$(window_seconds_for "$trigger")"
+        seconds="${TRIGGER_WINDOW[$trigger]}"
         [ "$seconds" -le "$fired_window" ] || fired_window="$seconds"
     done
 fi
@@ -342,7 +404,7 @@ fi
 for trigger in "${fired[@]}"; do
     [ "$trigger" = "force" ] && continue
     state_put "$trigger.last" "$now_epoch"
-    state_put "$trigger.count" 0
+    reset_trigger_state "$trigger"
 done
 
 trigger_value="auto:$(IFS=,; printf '%s' "${fired[*]}")"
@@ -369,7 +431,8 @@ pack="$(incident_new_pack "$ROLE")"
 incident_id="$(basename "$pack")"
 
 collector_path="$SCRIPT_DIR/auto-capture.sh"
-collector_sha256="$(incident_sha256_combined "$collector_path" "$SCRIPT_DIR/lib/incident-common.sh")"
+collector_sha256="$(incident_sha256_combined "$collector_path" \
+    "$SCRIPT_DIR/lib/incident-common.sh" "$SCRIPT_DIR/lib/incident-sources.sh")"
 release_tag="${RELEASE_TAG:-unknown}"
 if [ "$release_tag" = "unknown" ] && [ -r /opt/hardware-mall/.current-image-tag ]; then
     release_tag="$(< /opt/hardware-mall/.current-image-tag)"
@@ -377,7 +440,18 @@ fi
 if [ -n "${IMAGE_TAGS:-}" ]; then
     image_tags="$IMAGE_TAGS"
 else
-    image_tags="$("$DOCKER_BIN" inspect -f '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)"
+    image_limit="$(run_budget_remaining)"
+    if [ "$image_limit" -gt 0 ]; then
+        if incident_have timeout; then
+            image_tags="$(timeout "$image_limit" "$DOCKER_BIN" inspect \
+                -f '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)"
+        else
+            image_tags="$("$DOCKER_BIN" inspect -f '{{.Config.Image}}' \
+                "$CONTAINER" 2>/dev/null || true)"
+        fi
+    else
+        image_tags=""
+    fi
     image_tags="${image_tags:-unknown}"
 fi
 
@@ -398,23 +472,16 @@ incident_manifest_set "$pack" sensitive_warning "$INCIDENT_SENSITIVE_WARNING"
 
 # ---- 采集：单次目标不超过 CAPTURE_BUDGET_SECONDS ---------------------------
 
-capture_deadline=$(( $(date +%s) + CAPTURE_BUDGET_SECONDS ))
-
-budget_remaining() {
-    local remaining=$((capture_deadline - $(date +%s)))
-    [ "$remaining" -ge 0 ] || remaining=0
-    printf '%s\n' "$remaining"
-}
-
 # capture_within_budget <pack> <relative file> <command timeout> <command...>
+# 预算耗尽时记录原因并返回专用退出码，避免调用方再报一次“命令失败”。
 capture_within_budget() {
     local pack_dir="$1" rel="$2" limit="$3" remaining
     shift 3
-    remaining="$(budget_remaining)"
+    remaining="$(run_budget_remaining)"
     if [ "$remaining" -le 0 ]; then
         incident_record_missing "$pack_dir" "$rel" \
             "取证耗时预算 ${CAPTURE_BUDGET_SECONDS}s 已耗尽"
-        return 1
+        return "$INCIDENT_CAPTURE_BUDGET_EXHAUSTED"
     fi
     [ "$limit" -le "$remaining" ] || limit="$remaining"
     incident_capture "$pack_dir" "$rel" "$limit" "$@"
@@ -439,8 +506,8 @@ capture_host_snapshot() {
         incident_record_included "$pack_dir" host/system.txt
     else
         status=$?
-        incident_record_missing "$pack_dir" host-system \
-            "系统快照采集失败（退出码 $status）"
+        incident_record_capture_failure "$pack_dir" host-system \
+            "系统快照采集失败" "$status"
     fi
 }
 
@@ -452,15 +519,16 @@ capture_containers() {
         incident_record_included "$pack_dir" containers/ps.txt
     else
         status=$?
-        incident_record_missing "$pack_dir" docker "docker ps 失败（退出码 $status）"
+        incident_record_capture_failure "$pack_dir" docker "docker ps 失败" "$status"
     fi
 
     if capture_within_budget "$pack_dir" "containers/$CONTAINER-inspect.json" 10 \
         "$DOCKER_BIN" inspect "$CONTAINER"; then
         incident_record_included "$pack_dir" "containers/$CONTAINER-inspect.json"
     else
-        incident_record_missing "$pack_dir" "container:$CONTAINER" \
-            "docker inspect 失败（退出码 $?）"
+        status=$?
+        incident_record_capture_failure "$pack_dir" "container:$CONTAINER" \
+            "docker inspect 失败" "$status"
     fi
 
     if capture_within_budget "$pack_dir" "containers/$CONTAINER.log" 15 \
@@ -468,14 +536,15 @@ capture_containers() {
         --tail 50000 "$CONTAINER"; then
         incident_record_included "$pack_dir" "containers/$CONTAINER.log"
     else
-        incident_record_missing "$pack_dir" "container-log:$CONTAINER" \
-            "docker logs 失败（退出码 $?）"
+        status=$?
+        incident_record_capture_failure "$pack_dir" "container-log:$CONTAINER" \
+            "docker logs 失败" "$status"
     fi
 }
 
 capture_threaddump() {
     local pack_dir="$1" sigquit_at status wait remaining kill_rc=0
-    remaining="$(budget_remaining)"
+    remaining="$(run_budget_remaining)"
     if [ "$remaining" -le 0 ]; then
         incident_record_missing "$pack_dir" threaddump \
             "取证耗时预算 ${CAPTURE_BUDGET_SECONDS}s 已耗尽"
@@ -499,166 +568,33 @@ capture_threaddump() {
     incident_record_included "$pack_dir" containers/sigquit.txt
 
     wait="$THREADDUMP_WAIT_SECONDS"
-    remaining="$(budget_remaining)"
+    remaining="$(run_budget_remaining)"
     [ "$wait" -le "$remaining" ] || wait="$remaining"
     [ "$wait" -gt 0 ] && sleep "$wait"
 
     if capture_within_budget "$pack_dir" app/threaddump.log 10 \
         "$DOCKER_BIN" logs --since "$sigquit_at" --tail 20000 "$CONTAINER"; then
-        incident_record_included "$pack_dir" app/threaddump.log
+        if [ -s "$pack_dir/app/threaddump.log" ]; then
+            incident_record_included "$pack_dir" app/threaddump.log
+        else
+            incident_record_missing "$pack_dir" threaddump \
+                "SIGQUIT 后线程栈为空（JVM 未在 ${THREADDUMP_WAIT_SECONDS}s 内写出）"
+        fi
     else
         status=$?
-        incident_record_missing "$pack_dir" threaddump \
-            "SIGQUIT 后读取线程栈失败（退出码 $status）"
+        incident_record_capture_failure "$pack_dir" threaddump \
+            "SIGQUIT 后读取线程栈失败" "$status"
     fi
 }
 
-resolve_app_log_dir() {
-    local source
-    if [ -n "$APP_LOG_DIR" ]; then
-        printf '%s\n' "$APP_LOG_DIR"
-        return 0
-    fi
-    if incident_have "$DOCKER_BIN"; then
-        source="$("$DOCKER_BIN" inspect -f \
-            "{{range .Mounts}}{{if eq .Destination \"$APP_LOG_CONTAINER_DIR\"}}{{.Source}}{{end}}{{end}}" \
-            "$APP_LOG_CONTAINER" 2>/dev/null || true)"
-        if [ -n "$source" ]; then
-            printf '%s\n' "$source"
-            return 0
-        fi
-    fi
-    return 1
-}
-
-# 自动包只记录应用日志元数据，不复制日志内容。
-capture_app_metadata() {
-    local pack_dir="$1" source
-    source="$(resolve_app_log_dir)" || source=""
-    printf 'window_start: %s\nwindow_end: %s\nsource: %s\n' \
-        "$window_start" "$window_end" "${source:-unresolved}" > "$pack_dir/app/window.txt"
-    incident_record_included "$pack_dir" app/window.txt
-
-    if [ -z "$source" ] || [ ! -d "$source" ]; then
-        incident_record_missing "$pack_dir" app-logs \
-            "应用日志目录不可用（${source:-未解析到 docker 卷}）"
-        return 0
-    fi
-
-    printf 'file\tsize\tmtime\tcopied\n' > "$pack_dir/app/log-files.txt"
-    { find "$source" -maxdepth 1 -type f \
-        \( -name 'application.log' -o -name 'application.*' \) \
-        -printf '%f\t%s\t%T@\n' 2>/dev/null || true; } \
-        | sort -t $'\t' -k3,3nr \
-        | awk -F '\t' '{ printf "%s\t%s\t%s\tno (auto 包只记录元数据)\n", $1, $2, $3 }' \
-        >> "$pack_dir/app/log-files.txt"
-    incident_record_included "$pack_dir" app/log-files.txt
-    if [ "$(wc -l < "$pack_dir/app/log-files.txt")" -le 1 ]; then
-        incident_record_missing "$pack_dir" app-logs \
-            "目录内没有 application.log 或轮转文件（$source）"
-    fi
-}
-
-capture_db() {
-    local pack_dir="$1" status
-    local db_host db_port db_name db_user db_pass
-    db_host="${DB_HOST:-$(incident_env_value DB_HOST "$ENV_FILE")}"; db_host="${db_host:-127.0.0.1}"
-    db_port="${DB_PORT:-$(incident_env_value DB_PORT "$ENV_FILE")}"; db_port="${db_port:-3306}"
-    db_name="${DB_NAME:-$(incident_env_value DB_NAME "$ENV_FILE")}"; db_name="${db_name:-hardware_mall}"
-    db_user="${DB_USERNAME:-$(incident_env_value DB_USERNAME "$ENV_FILE")}"; db_user="${db_user:-hardware_mall}"
-    db_pass="${MYSQL_PWD:-${DB_PASSWORD:-$(incident_env_value DB_PASSWORD "$ENV_FILE")}}"
-
-    if ! incident_have "$MYSQL_BIN"; then
-        incident_record_missing "$pack_dir" mysql "mysql 客户端不可用（$MYSQL_BIN）"
-        return 0
-    fi
-    if [ -z "$db_pass" ]; then
-        incident_record_missing "$pack_dir" mysql "缺少 DB_PASSWORD / MYSQL_PWD"
-        return 0
-    fi
-
-    if MYSQL_PWD="$db_pass" capture_within_budget "$pack_dir" db/processlist.txt 10 \
-        "$MYSQL_BIN" --protocol=TCP -h "$db_host" -P "$db_port" -u "$db_user" \
-        "$db_name" -e "SHOW FULL PROCESSLIST;"; then
-        incident_record_included "$pack_dir" db/processlist.txt
-    else
-        status=$?
-        incident_record_missing "$pack_dir" mysql-processlist \
-            "SHOW FULL PROCESSLIST 失败（退出码 $status）"
-    fi
-}
-
-capture_cache() {
-    local pack_dir="$1" status
-    local redis_host redis_port redis_pass
-    redis_host="${REDIS_HOST:-$(incident_env_value REDIS_HOST "$ENV_FILE")}"; redis_host="${redis_host:-127.0.0.1}"
-    redis_port="${REDIS_PORT:-$(incident_env_value REDIS_PORT "$ENV_FILE")}"; redis_port="${redis_port:-6379}"
-    redis_pass="${REDIS_PASSWORD:-$(incident_env_value REDIS_PASSWORD "$ENV_FILE")}"
-
-    if ! incident_have "$REDIS_CLI_BIN"; then
-        incident_record_missing "$pack_dir" redis "redis-cli 不可用（$REDIS_CLI_BIN）"
-        return 0
-    fi
-
-    local auth_env=()
-    if [ -n "$redis_pass" ]; then
-        auth_env=(env REDISCLI_AUTH="$redis_pass")
-    fi
-    if capture_within_budget "$pack_dir" cache/info.txt 10 \
-        "${auth_env[@]}" "$REDIS_CLI_BIN" -h "$redis_host" -p "$redis_port" INFO; then
-        incident_record_included "$pack_dir" cache/info.txt
-    else
-        status=$?
-        incident_record_missing "$pack_dir" redis "redis-cli INFO 失败（退出码 $status）"
-    fi
-}
-
-capture_network() {
-    local pack_dir="$1" status
-    if incident_have "$SS_BIN"; then
-        if capture_within_budget "$pack_dir" network/ss-summary.txt 5 "$SS_BIN" -s; then
-            incident_record_included "$pack_dir" network/ss-summary.txt
-        else
-            incident_record_missing "$pack_dir" ss-summary "ss -s 失败（退出码 $?）"
-        fi
-        if capture_within_budget "$pack_dir" network/ss-tcp.txt 5 "$SS_BIN" -tan; then
-            incident_record_included "$pack_dir" network/ss-tcp.txt
-        else
-            incident_record_missing "$pack_dir" ss-tcp "ss -tan 失败（退出码 $?）"
-        fi
-    else
-        incident_record_missing "$pack_dir" ss "ss 不可用（$SS_BIN）"
-    fi
-
-    if [ -r "$PROC_NET_DEV_FILE" ] \
-        && cp "$PROC_NET_DEV_FILE" "$pack_dir/network/proc-net-dev.txt" 2>/dev/null; then
-        incident_record_included "$pack_dir" network/proc-net-dev.txt
-    else
-        incident_record_missing "$pack_dir" proc-net-dev \
-            "$PROC_NET_DEV_FILE 不可读或复制失败"
-    fi
-
-    if incident_have "$CONNTRACK_BIN"; then
-        if capture_within_budget "$pack_dir" network/conntrack.txt 5 \
-            "$CONNTRACK_BIN" -L; then
-            incident_record_included "$pack_dir" network/conntrack.txt
-        else
-            status=$?
-            incident_record_missing "$pack_dir" conntrack \
-                "conntrack -L 失败（退出码 $status）"
-        fi
-    else
-        incident_record_missing "$pack_dir" conntrack "conntrack 不可用（$CONNTRACK_BIN）"
-    fi
-}
 
 capture_host_snapshot "$pack"
 capture_containers "$pack"
 capture_threaddump "$pack"
-capture_app_metadata "$pack"
-capture_db "$pack"
-capture_cache "$pack"
-capture_network "$pack"
+INCIDENT_FS_TIMEOUT="$(run_budget_remaining)" incident_capture_app_metadata "$pack"
+incident_capture_db "$pack" capture_within_budget processlist
+incident_capture_cache "$pack" capture_within_budget info
+incident_capture_network "$pack" capture_within_budget
 
 incident_finalize_pack "$pack"
 finalized=1

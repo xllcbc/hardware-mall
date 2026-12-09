@@ -24,6 +24,8 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib/incident-common.sh
 . "$SCRIPT_DIR/lib/incident-common.sh"
+# shellcheck source=lib/incident-sources.sh
+. "$SCRIPT_DIR/lib/incident-sources.sh"
 
 ROLE="manual"
 APP_LOG_MAX_BYTES="${APP_LOG_MAX_BYTES:-$INCIDENT_APP_LOG_MAX_BYTES}"
@@ -63,11 +65,6 @@ finalize_on_exit() {
     exit "$rc"
 }
 trap finalize_on_exit EXIT
-
-# env_value <KEY> [file] — 从不 source .env，避免执行任意内容。
-env_value() {
-    incident_env_value "$1" "${2:-$ENV_FILE}"
-}
 
 capture_host_snapshot() {
     local pack="$1"
@@ -210,24 +207,6 @@ capture_containers() {
     done
 }
 
-resolve_app_log_dir() {
-    local docker_bin="$DOCKER_BIN" source
-    if [ -n "${APP_LOG_DIR:-}" ]; then
-        printf '%s\n' "$APP_LOG_DIR"
-        return 0
-    fi
-    if incident_have "$docker_bin"; then
-        source="$("$docker_bin" inspect -f \
-            "{{range .Mounts}}{{if eq .Destination \"$APP_LOG_CONTAINER_DIR\"}}{{.Source}}{{end}}{{end}}" \
-            "$APP_LOG_CONTAINER" 2>/dev/null || true)"
-        if [ -n "$source" ]; then
-            printf '%s\n' "$source"
-            return 0
-        fi
-    fi
-    return 1
-}
-
 # 默认自动发现当前存在的容器；CONTAINERS 显式设置时以设置为准。
 discover_containers() {
     local docker_bin="$1" list="${CONTAINERS:-}"
@@ -257,7 +236,7 @@ capture_app_logs() {
         ''|*[!0-9]*) max_bytes="$INCIDENT_APP_LOG_MAX_BYTES" ;;
     esac
 
-    source="$(resolve_app_log_dir)" || source=""
+    source="$(incident_resolve_app_log_dir)" || source=""
     if [ -z "$source" ] || [ ! -d "$source" ]; then
         incident_record_missing "$pack" app-logs \
             "应用日志目录不可用（${source:-未解析到 docker 卷}）"
@@ -317,155 +296,6 @@ capture_app_logs() {
     fi
 }
 
-capture_db() {
-    local pack="$1" status
-    local mysql_bin="$MYSQL_BIN"
-    local db_host db_port db_name db_user db_pass
-    db_host="${DB_HOST:-$(env_value DB_HOST)}"; db_host="${db_host:-127.0.0.1}"
-    db_port="${DB_PORT:-$(env_value DB_PORT)}"; db_port="${db_port:-3306}"
-    db_name="${DB_NAME:-$(env_value DB_NAME)}"; db_name="${db_name:-hardware_mall}"
-    db_user="${DB_USERNAME:-$(env_value DB_USERNAME)}"; db_user="${db_user:-hardware_mall}"
-    db_pass="${MYSQL_PWD:-${DB_PASSWORD:-$(env_value DB_PASSWORD)}}"
-
-    if ! incident_have "$mysql_bin"; then
-        incident_record_missing "$pack" mysql "mysql 客户端不可用（$mysql_bin）"
-        return 0
-    fi
-    if [ -z "$db_pass" ]; then
-        incident_record_missing "$pack" mysql "缺少 DB_PASSWORD / MYSQL_PWD"
-        return 0
-    fi
-
-    local -a args=(--protocol=TCP -h "$db_host" -P "$db_port" -u "$db_user" "$db_name")
-    if MYSQL_PWD="$db_pass" incident_capture "$pack" db/status.txt 30 \
-        "$mysql_bin" "${args[@]}" -e \
-        "SHOW GLOBAL STATUS; SHOW VARIABLES WHERE Variable_name IN ('version','max_connections','innodb_buffer_pool_size','log_bin','binlog_expire_logs_seconds');"; then
-        incident_record_included "$pack" db/status.txt
-    else
-        status=$?
-        incident_record_missing "$pack" mysql "mysql 查询失败（退出码 $status）"
-        return 0
-    fi
-
-    if MYSQL_PWD="$db_pass" incident_capture "$pack" db/processlist.txt 20 \
-        "$mysql_bin" "${args[@]}" -e "SHOW FULL PROCESSLIST;"; then
-        incident_record_included "$pack" db/processlist.txt
-    else
-        incident_record_missing "$pack" mysql-processlist "SHOW FULL PROCESSLIST 失败（退出码 $?）"
-    fi
-    if MYSQL_PWD="$db_pass" incident_capture "$pack" db/innodb-status.txt 20 \
-        "$mysql_bin" "${args[@]}" -e "SHOW ENGINE INNODB STATUS\\G"; then
-        incident_record_included "$pack" db/innodb-status.txt
-    else
-        incident_record_missing "$pack" mysql-innodb "SHOW ENGINE INNODB STATUS 失败（退出码 $?）"
-    fi
-
-    local slow_log="${MYSQL_SLOW_LOG:-/var/log/mysql/slow.log}"
-    if [ -r "$slow_log" ]; then
-        if tail -n 5000 "$slow_log" > "$pack/db/slow-log.tail" 2>/dev/null \
-            && [ -s "$pack/db/slow-log.tail" ]; then
-            incident_record_included "$pack" db/slow-log.tail
-        else
-            incident_record_missing "$pack" mysql-slow-log "慢查询日志复制失败或为空（$slow_log）"
-        fi
-    else
-        incident_record_missing "$pack" mysql-slow-log "慢查询日志不可读（$slow_log）"
-    fi
-}
-
-capture_cache() {
-    local pack="$1" status
-    local redis_bin="$REDIS_CLI_BIN"
-    local redis_host redis_port redis_pass
-    redis_host="${REDIS_HOST:-$(env_value REDIS_HOST)}"; redis_host="${redis_host:-127.0.0.1}"
-    redis_port="${REDIS_PORT:-$(env_value REDIS_PORT)}"; redis_port="${redis_port:-6379}"
-    redis_pass="${REDIS_PASSWORD:-$(env_value REDIS_PASSWORD)}"
-
-    if ! incident_have "$redis_bin"; then
-        incident_record_missing "$pack" redis "redis-cli 不可用（$redis_bin）"
-        return 0
-    fi
-
-    local -a args=(-h "$redis_host" -p "$redis_port")
-    local -a auth_env=()
-    if [ -n "$redis_pass" ]; then
-        # 用 REDISCLI_AUTH 避免密码出现在进程参数；只在本次命令环境内生效。
-        auth_env=(env REDISCLI_AUTH="$redis_pass")
-    fi
-
-    if incident_capture "$pack" cache/info.txt 20 \
-        "${auth_env[@]}" "$redis_bin" "${args[@]}" INFO; then
-        incident_record_included "$pack" cache/info.txt
-    else
-        status=$?
-        incident_record_missing "$pack" redis "redis-cli INFO 失败（退出码 $status）"
-        return 0
-    fi
-    if incident_capture "$pack" cache/clients.txt 20 \
-        "${auth_env[@]}" "$redis_bin" "${args[@]}" CLIENT LIST; then
-        incident_record_included "$pack" cache/clients.txt
-    else
-        incident_record_missing "$pack" redis-clients "redis-cli CLIENT LIST 失败（退出码 $?）"
-    fi
-    if incident_capture "$pack" cache/slowlog.txt 20 \
-        "${auth_env[@]}" "$redis_bin" "${args[@]}" SLOWLOG GET 50; then
-        incident_record_included "$pack" cache/slowlog.txt
-    else
-        incident_record_missing "$pack" redis-slowlog "redis-cli SLOWLOG GET 失败（退出码 $?）"
-    fi
-}
-
-capture_network() {
-    local pack="$1" ss_bin="$SS_BIN" ip_bin="$IP_BIN" status
-    if incident_have "$ss_bin"; then
-        if incident_capture "$pack" network/ss-summary.txt 20 "$ss_bin" -s; then
-            incident_record_included "$pack" network/ss-summary.txt
-        else
-            incident_record_missing "$pack" ss-summary "ss -s 失败（退出码 $?）"
-        fi
-        if incident_capture "$pack" network/ss-listen.txt 20 "$ss_bin" -ltnp; then
-            incident_record_included "$pack" network/ss-listen.txt
-        else
-            incident_record_missing "$pack" ss-listen "ss -ltnp 失败（退出码 $?）"
-        fi
-        if incident_capture "$pack" network/ss-tcp.txt 20 "$ss_bin" -tan; then
-            incident_record_included "$pack" network/ss-tcp.txt
-        else
-            incident_record_missing "$pack" ss-tcp "ss -tan 失败（退出码 $?）"
-        fi
-    else
-        incident_record_missing "$pack" ss "ss 不可用（$ss_bin）"
-    fi
-
-    if [ -r /proc/net/dev ]; then
-        if cp /proc/net/dev "$pack/network/proc-net-dev.txt"; then
-            incident_record_included "$pack" network/proc-net-dev.txt
-        else
-            incident_record_missing "$pack" proc-net-dev "/proc/net/dev 复制失败"
-        fi
-    else
-        incident_record_missing "$pack" proc-net-dev "/proc/net/dev 不可读"
-    fi
-    if incident_have "$ip_bin"; then
-        if incident_capture "$pack" network/ip-link.txt 20 "$ip_bin" -s link; then
-            incident_record_included "$pack" network/ip-link.txt
-        else
-            incident_record_missing "$pack" ip-link "ip -s link 失败（退出码 $?）"
-        fi
-    else
-        incident_record_missing "$pack" ip-link "ip 不可用（$ip_bin）"
-    fi
-    if incident_have "$CONNTRACK_BIN"; then
-        if incident_capture "$pack" network/conntrack.txt 20 "$CONNTRACK_BIN" -L; then
-            incident_record_included "$pack" network/conntrack.txt
-        else
-            status=$?
-            incident_record_missing "$pack" conntrack "conntrack -L 失败（退出码 $status）"
-        fi
-    else
-        incident_record_missing "$pack" conntrack "conntrack 不可用（$CONNTRACK_BIN）"
-    fi
-}
 
 since_arg="${INCIDENT_SINCE:-}"
 until_arg="${INCIDENT_UNTIL:-}"
@@ -517,7 +347,8 @@ pack="$(incident_new_pack "$ROLE")"
 incident_id="$(basename "$pack")"
 
 collector_path="$SCRIPT_DIR/manual-capture.sh"
-collector_sha256="$(incident_sha256_combined "$collector_path" "$SCRIPT_DIR/lib/incident-common.sh")"
+collector_sha256="$(incident_sha256_combined "$collector_path" \
+    "$SCRIPT_DIR/lib/incident-common.sh" "$SCRIPT_DIR/lib/incident-sources.sh")"
 detected_at="${DETECTED_AT:-$window_end}"
 release_tag="${RELEASE_TAG:-unknown}"
 if [ "$release_tag" = "unknown" ] && [ -r /opt/hardware-mall/.current-image-tag ]; then
@@ -543,9 +374,9 @@ incident_manifest_set "$pack" sensitive_warning "$INCIDENT_SENSITIVE_WARNING"
 capture_host "$pack"
 capture_containers "$pack"
 capture_app_logs "$pack"
-capture_db "$pack"
-capture_cache "$pack"
-capture_network "$pack"
+incident_capture_db "$pack" incident_capture full
+incident_capture_cache "$pack" incident_capture full
+incident_capture_network "$pack" incident_capture
 
 incident_finalize_pack "$pack"
 finalized=1
